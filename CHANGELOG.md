@@ -1,5 +1,19 @@
 # 更新日志
 
+## 1.4.0
+
+**托盘菜单新增「活动监视器」**
+- 菜单栏图标 → 活动监视器：直接打开 macOS 自带的 Activity Monitor
+- 用 bundle id（`com.apple.ActivityMonitor`）反查路径，兼容新旧系统位置
+  （`/System/Applications/Utilities/` 与旧版 `/Applications/Utilities/`），查不到会 beep 提示
+- 中英双语文案（活动监视器 / Activity Monitor）
+
+**顺手修的**
+- `SCNetworkInterfaceCopyAll()` 实测约 **2.9 ms**：判断"Wi-Fi/以太网"原来挂在每 2 秒一次的
+  主接口刷新上，等于给常驻开销白加约 0.15% CPU → 改为只在**主接口名变化**时重算（5 分钟兜底）
+- 自检里的"采样耗时"原来反复读异步的 `lastSampleMillis`（读到同一个旧值，碰巧是温度刷新拍
+  就误判）→ 改为直接用核心采样器同步计时 8 拍
+
 ## 1.3.0
 
 **面板显示网络详情：连接方式 + IP + 网关**

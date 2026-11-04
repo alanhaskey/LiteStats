@@ -161,8 +161,13 @@ final class NetworkSensor {
     /// 读 `State:/Network/Global/IPv4` 的 PrimaryInterface，带 TTL 缓存。
     /// 缓存的默认网关（和 PrimaryInterface 同一次 configd 查询拿到）
     private var cachedGateway: String?
-    /// 缓存的主接口连接方式
+    /// 缓存的主接口连接方式。`SCNetworkInterfaceCopyAll()` 实测约 **2.9 ms**，
+    /// 比整个采样还贵，所以只在**主接口名变化**（或超过 5 分钟兜底）时才重算，
+    /// 绝不能挂在每 2 秒一次的主接口刷新上（那样等于给常驻开销加 0.15% CPU）。
     private var cachedKind: ConnectionKind?
+    private var cachedKindName: String?
+    private var cachedKindAt: TimeInterval = 0
+    private let kindTTL: TimeInterval = 300
 
     private func resolvePrimaryInterface(now: TimeInterval) -> String? {
         if now - lastPrimaryLookup < primaryTTL { return cachedPrimary }
@@ -182,7 +187,11 @@ final class NetworkSensor {
         }
         cachedPrimary = name
         cachedGateway = value["Router"] as? String
-        cachedKind = Self.connectionKind(ofBSDName: name)
+        if cachedKindName != name || now - cachedKindAt > kindTTL {
+            cachedKind = Self.connectionKind(ofBSDName: name)
+            cachedKindName = name
+            cachedKindAt = now
+        }
         return name
     }
 

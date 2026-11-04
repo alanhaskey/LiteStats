@@ -253,6 +253,16 @@ enum SelfTest {
         } else {
             info("没识别出连接方式，跳过")
         }
+        // 托盘菜单里的"活动监视器"：能定位到系统自带 App
+        if let monitorURL = SystemApp.activityMonitorURL() {
+            check("能定位到系统自带的活动监视器",
+                  monitorURL.lastPathComponent == "Activity Monitor.app"
+                  && FileManager.default.fileExists(atPath: monitorURL.path),
+                  monitorURL.path)
+        } else {
+            check("能定位到系统自带的活动监视器", false, "bundle id 与常见路径都没找到")
+        }
+
         check("面板高度包含新增的网络信息行",
               Theme.bodyHeight == 273,
               "\(Theme.bodyHeight)（底行 12pt + 间距 6）")
@@ -287,10 +297,16 @@ enum SelfTest {
             // 采样耗时：看多次采样的中位数（典型路径），不看某一拍。
             // 原因：温度是"每 N 拍刷一次、每次轮转读 8 个传感器"，那一拍本来就要 10–20ms，
             // 只有最后一拍的断言会偶发误报。
-            var durations: [Double] = [service.lastSampleMillis]
-            for _ in 0..<7 {
-                pump(0.25)
-                durations.append(service.lastSampleMillis)
+            // 直接用核心采样器同步计时 8 拍：
+            // 不要读 service.lastSampleMillis —— sampleNow() 是异步的，
+            // 连续读 8 次拿到的还是同一个旧值（碰巧是温度刷新拍就会误判成变慢）。
+            let probeMonitor = SystemMonitor()
+            _ = probeMonitor.sample()
+            var durations: [Double] = []
+            for _ in 0..<8 {
+                let start = DispatchTime.now()
+                _ = probeMonitor.sample()
+                durations.append(Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
             }
             let sortedDurations = durations.sorted()
             let median = sortedDurations[sortedDurations.count / 2]

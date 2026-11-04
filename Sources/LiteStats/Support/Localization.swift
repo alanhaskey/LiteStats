@@ -162,6 +162,7 @@ final class Localization {
         // 菜单栏
         "menu.tooltip": Entry(zh: "LiteStats — 悬浮刘海查看系统状态", en: "LiteStats — hover the notch for system status"),
         "menu.history": Entry(zh: "历史统计", en: "History"),
+        "menu.activityMonitor": Entry(zh: "活动监视器", en: "Activity Monitor"),
         "menu.settings": Entry(zh: "设置…", en: "Settings…"),
         "menu.quit": Entry(zh: "退出 LiteStats", en: "Quit LiteStats"),
 

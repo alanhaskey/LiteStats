@@ -46,10 +46,15 @@ final class StatusItemController: NSObject {
     }
 
     private func buildMenu(_ menu: NSMenu) {
-        // 菜单保持极简：历史统计 / 设置 / 退出，其余都收在设置界面里。
+        // 菜单保持极简：历史统计 / 活动监视器 / 设置 / 退出，其余都收在设置界面里。
         let history = NSMenuItem(title: Localization.shared.t("menu.history"), action: #selector(openHistory), keyEquivalent: "h")
         history.target = self
         menu.addItem(history)
+
+        let activity = NSMenuItem(title: Localization.shared.t("menu.activityMonitor"),
+                                  action: #selector(openActivityMonitor), keyEquivalent: "")
+        activity.target = self
+        menu.addItem(activity)
 
         let settings = NSMenuItem(title: Localization.shared.t("menu.settings"), action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
@@ -65,6 +70,11 @@ final class StatusItemController: NSObject {
 
     @objc private func openSettings() {
         onOpenSettings()
+    }
+
+    /// 打开系统自带的「活动监视器」
+    @objc private func openActivityMonitor() {
+        SystemApp.openActivityMonitor()
     }
 
     @objc private func openHistory() {
