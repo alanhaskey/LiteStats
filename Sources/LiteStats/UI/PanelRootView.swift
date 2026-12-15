@@ -82,8 +82,7 @@ struct IslandShape: Shape, Animatable {
     /// 展开后能看到一颗胶囊压在面板顶上。现在宽度/顶边/高度/圆角一起插值：
     /// progress = 0 是那颗胶囊，progress = 1 正好等于面板体本身（圆槽被"吃掉"）。
     private func slotPath(_ p: CGFloat) -> Path {
-        var path = Path()
-        guard slot.width > 1, body.width > slot.width else { return path }
+        guard slot.width > 1, body.width > 1 else { return Path() }
 
         let widthT = pow(p, 0.85)                 // 先横向摊开
         let heightT = pow(p, 1.25)                // 再纵向落下
@@ -167,7 +166,7 @@ struct PanelRootView: View {
                            notch: layout.notchRect,
                            tab: layout.tabRect,
                            body: layout.bodyRect,
-                           bodyRadius: Theme.cornerRadius,
+                           bodyRadius: layout.cornerRadius,
                            tabRadius: Theme.tabCornerRadius)
     }
 
@@ -193,9 +192,18 @@ struct PanelRootView: View {
             // 否则 Shape 里的绝对坐标（窗口内）会和内容自身的坐标系对不上。
             ZStack(alignment: .topLeading) {
                 Color.clear.frame(width: size.width, height: size.height)
-                MetricsContent(service: service)
-                    .offset(x: layout.bodyRect.minX, y: layout.bodyRect.minY)
-                    .opacity(contentOpacity)
+                Group {
+                    if let workspace = presentation.workspace {
+                        ToolsView(service: service, presentation: presentation, workspace: workspace)
+                    } else {
+                        MetricsContent(service: service)
+                    }
+                }
+                .frame(width: Theme.panelWidth, height: Theme.bodyHeight + Theme.toolsHeight, alignment: .top)
+                .scaleEffect(layout.contentScale, anchor: .topLeading)
+                .frame(width: layout.bodyRect.width, height: layout.bodyRect.height, alignment: .topLeading)
+                .offset(x: layout.bodyRect.minX, y: layout.bodyRect.minY)
+                .opacity(contentOpacity)
             }
             .clipShape(shape)
         }

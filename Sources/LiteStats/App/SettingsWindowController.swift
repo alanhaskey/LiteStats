@@ -11,7 +11,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// 关闭时回调（AppDelegate 用它把引用置空，释放 SwiftUI 图）
     var onClose: (() -> Void)?
 
-    init(preferences: Preferences, service: MonitorService, onOpenHistory: @escaping () -> Void) {
+    init(preferences: Preferences, service: MonitorService, workspace: Workspace? = nil, onOpenHistory: @escaping () -> Void) {
         self.preferences = preferences
         self.service = service
 
@@ -27,7 +27,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         window.delegate = self
         let host = NSHostingView(rootView: SettingsView(preferences: preferences,
-                                                        service: service,
+                                                        service: service, workspace: workspace,
                                                         onOpenHistory: onOpenHistory))
         host.sizingOptions = []
         host.frame = window.contentView?.bounds ?? .zero

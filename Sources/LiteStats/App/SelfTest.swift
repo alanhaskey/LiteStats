@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import LiteStatsCore
 
 /// 无头自检：验证屏幕几何、窗口不变式、命中判定、真实绘制、以及传感器数值。
@@ -79,7 +80,7 @@ enum SelfTest {
             check("收起 frame 底边与菜单栏底边对齐",
                   abs(layout.collapsedFrame.minY - geometry.visibleFrame.maxY) < 0.5,
                   "\(layout.collapsedFrame.minY) vs \(geometry.visibleFrame.maxY)")
-            check("收起热区比刘海宽（左右可悬浮）",
+            check("收起窗口保留左右余量",
                   layout.collapsedFrame.width > notch.width,
                   "热区 \(layout.collapsedFrame.width) vs 刘海 \(notch.width)")
             check("岛颈完全覆盖刘海宽度", layout.tabRect.width >= notch.width,
@@ -169,6 +170,16 @@ enum SelfTest {
         let farAway = CGPoint(x: geometry.anchorX, y: geometry.screenTop - 500)
         check("悬浮刘海中心 → 展开", layout.shouldExpand(point: topCenter))
         check("屏幕中部 → 不展开", !layout.shouldExpand(point: farAway))
+        let padding = CGPoint(x: layout.collapsedFrame.minX + 1, y: layout.collapsedFrame.midY)
+        check("透明余量不触发展开", !layout.shouldExpand(point: padding))
+        var dwell = HoverDwell()
+        let sweep = (0...6).map { i in
+            dwell.update(at: CGPoint(x: 4 * i, y: 0), now: Double(i) * 0.1)
+        }
+        check("缓慢横穿热区也不展开", !sweep.contains(true))
+        check("轻微手抖不影响停留展开", dwell.update(at: CGPoint(x: 25, y: 2), now: 0.91))
+        _ = dwell.update(at: nil, now: 1)
+        check("离开或拖拽后重新计时", !dwell.update(at: CGPoint(x: 25, y: 2), now: 2))
         let bodyCenter = CGPoint(x: layout.expandedFrame.midX,
                                  y: layout.expandedFrame.minY + layout.bodyRect.height / 2)
         check("鼠标在面板体内 → 保持展开", layout.keepsExpanded(point: bodyCenter))
@@ -343,6 +354,7 @@ enum SelfTest {
         // MARK: 7. 设置界面
 
         verifySettingsWindow(service: dataService)
+        verifyWorkspace(layout: layout, service: dataService)
 
         // MARK: 8. 历史统计
 
@@ -462,11 +474,13 @@ enum SelfTest {
         growing.forceState(.expanded, animated: true)
         var heights: [CGFloat] = []
         var timeline: [String] = []
+        // 高度只需测中轴。Debug 下逐帧遍历整张 Retina 位图会错过后续动画帧。
+        let centerStrip = CGRect(x: layout.bodyRect.midX - 1, y: 0, width: 2, height: layout.windowSize.height)
         let animationStart = Date()
-        for _ in 0..<14 {
-            pump(0.04)
+        for _ in 0..<20 {
+            pump(0.025)
             if let bitmap = growing.renderContentBitmap(),
-               let bounds = alphaBounds(bitmap, scale: CGFloat(bitmap.pixelsWide) / max(layout.windowSize.width, 1)) {
+               let bounds = alphaBounds(bitmap, region: centerStrip, scale: CGFloat(bitmap.pixelsWide) / max(layout.windowSize.width, 1)) {
                 heights.append(bounds.height)
                 timeline.append(String(format: "%.0fms:%d", Date().timeIntervalSince(animationStart) * 1000, Int(bounds.height)))
             }
@@ -474,7 +488,7 @@ enum SelfTest {
         info("展开时间线 \(timeline.joined(separator: " "))")
         pump(0.8)
         let settled = growing.renderContentBitmap().flatMap {
-            alphaBounds($0, scale: CGFloat($0.pixelsWide) / max(layout.windowSize.width, 1))
+            alphaBounds($0, region: centerStrip, scale: CGFloat($0.pixelsWide) / max(layout.windowSize.width, 1))
         }
         info("展开动画采样到的高度序列：\(heights.map { Int($0) })（落定 \(settled.map { Int($0.height) } ?? -1)）")
         let intermediates = heights.filter { $0 > layout.notchRect.height + 4 && $0 < (settled?.height ?? 0) - 6 }
@@ -484,8 +498,328 @@ enum SelfTest {
         animated.stop()
     }
 
+    /// 用真正的 AppKit 接收方读取历史图片，而不是只断言 writeObjects 返回 true。
+    private static func verifyImageRecall(root: URL, defaults: UserDefaults, board: NSPasteboard) {
+        guard let tiff = NSImage(systemSymbolName: "leaf.fill", accessibilityDescription: nil)?.tiffRepresentation,
+              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+            check("准备剪贴板图片", false); return
+        }
+        let panel = NotchPanel(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+        panel.allowsTyping = true
+        check("点击历史条目不抢键盘焦点，搜索框仍可输入", panel.canBecomeKey && panel.becomesKeyOnlyIfNeeded
+              && !ExportHandle.DragView(frame: .zero).needsPanelToBecomeKey && NSTextField().needsPanelToBecomeKey)
+        for (type, bytes) in [(NSPasteboard.PasteboardType.tiff, tiff), (.png, png)] {
+            let dir = root.appendingPathComponent(type.rawValue)
+            let history = Workspace(directory: dir, defaults: defaults, pasteboard: board)
+            history.setRecording(true)
+            defer { history.setRecording(false) }
+            board.clearContents(); board.setData(bytes, forType: type); history.captureChange()
+            board.clearContents(); board.setString("new text", forType: .string); history.captureChange()
+            guard let old = history.clips.last, old.kind == .image, history.clips.first?.kind == .text else {
+                check("先图片再文本：" + type.rawValue, false); continue
+            }
+            history.copy(old)
+            let item = board.pasteboardItems?.first
+            let restoredPNG = item?.data(forType: .png).flatMap { NSBitmapImageRep(data: $0) }
+            let restoredTIFF = item?.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0) }
+            check("回选历史图片：" + type.rawValue + " 同一条目可读 PNG 和 TIFF、原图无损",
+                  history.message == L("tools.copiedImage") && board.pasteboardItems?.count == 1 &&
+                  item?.data(forType: type) == bytes && restoredPNG != nil && restoredTIFF != nil &&
+                  board.string(forType: .string) == nil)
+            let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+            editor.isRichText = true; editor.importsGraphics = true
+            check("富文本框实际粘贴图片：" + type.rawValue, editor.readSelection(from: board) &&
+                  editor.textStorage?.length == 1 && editor.textStorage?.attribute(.attachment, at: 0, effectiveRange: nil) != nil)
+            history.captureChange()
+            check("回写图片不重新采集：" + type.rawValue, history.clips.count == 2 && history.clips.first?.kind == .text)
+            history.setRecording(false)
+            let reopened = Workspace(directory: dir, defaults: defaults, pasteboard: board)
+            board.clearContents(); board.setString("after relaunch", forType: .string)
+            reopened.copy(old)
+            check("重启和暂停记录后仍可复用图片：" + type.rawValue, board.data(forType: .png) != nil && NSImage(pasteboard: board) != nil)
+            try? Data("broken".utf8).write(to: dir.appendingPathComponent(old.id.uuidString + ".clip"), options: .atomic)
+            board.clearContents(); board.setString("keep this", forType: .string)
+            reopened.copy(old)
+            check("损坏图片不谎报成功且保留原剪贴板：" + type.rawValue,
+                  reopened.message == L("tools.copyError") && board.string(forType: .string) == "keep this")
+        }
+    }
+
+    /// Finder 的「复制图片文件」和「复制图像」走不同入口。用文件 URL 重放，再验证同一项的两种用途。
+    private static func verifyFileImageRecall(root: URL, defaults: UserDefaults, board: NSPasteboard) {
+        guard let data = NSImage(systemSymbolName: "leaf.fill", accessibilityDescription: nil)?.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: data) else { check("准备图片文件", false); return }
+        let dir = root.appendingPathComponent("FinderHistory")
+        let history = Workspace(directory: dir, defaults: defaults, pasteboard: board)
+        history.setRecording(true)
+        defer { history.setRecording(false) }
+        var urls: [URL] = []
+        for (ext, format) in [("png", NSBitmapImageRep.FileType.png), ("jpg", .jpeg)] {
+            let url = root.appendingPathComponent("测试 图像 #1." + ext)
+            guard let bytes = bitmap.representation(using: format, properties: [:]),
+                  (try? bytes.write(to: url)) != nil else { check("生成图片文件：" + ext, false); continue }
+            urls.append(url)
+            board.clearContents(); board.writeObjects([url as NSURL]); history.captureChange()
+            guard let old = history.clips.first, old.kind == .files else { check("采集文件地址", false); continue }
+            board.clearContents(); board.setString("new text", forType: .string); history.captureChange()
+            history.copy(old)
+            let item = board.pasteboardItems?.first
+            check("图片文件 → 文本 → 回选：同一项保留 URL、PNG、TIFF：" + ext,
+                  board.pasteboardItems?.count == 1 && Workspace.fileURLs(board).map { $0.resolvingSymlinksInPath().path } == [url.resolvingSymlinksInPath().path] &&
+                  item?.data(forType: .png).flatMap { NSBitmapImageRep(data: $0) } != nil &&
+                  item?.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0) } != nil)
+            history.captureChange()
+            check("图片文件回写不重复采集：" + ext, history.clips.first?.kind == .text && history.message == L("tools.copiedImage"))
+            check("仅复制图片时不携带文件地址：" + ext, history.copy(old, imageOnly: true) &&
+                  board.data(forType: .png) != nil && board.string(forType: .fileURL) == nil && Workspace.fileURLs(board).isEmpty)
+            let reopened = Workspace(directory: dir, defaults: defaults, pasteboard: board)
+            defer { reopened.stopTimer() }
+            board.clearContents(); board.setString("after restart", forType: .string)
+            if let record = reopened.clips.first(where: { $0.id == old.id }) { reopened.copy(record) }
+            check("旧文件记录无需重新复制：" + ext, board.data(forType: .png) != nil && NSImage(pasteboard: board) != nil)
+        }
+        board.clearContents(); board.writeObjects(urls as [NSURL]); history.captureChange()
+        if let group = history.clips.first { history.copy(group) }
+        check("多张图片仍按整组文件粘贴", urls.count == 2 && Workspace.fileURLs(board).map { $0.resolvingSymlinksInPath().path } == urls.map { $0.resolvingSymlinksInPath().path })
+    }
+
+    /// 用独立目录的真实文件事件验证，绝不调用截屏命令或读取用户桌面。
+    private static func verifyScreenshotShelf(root: URL, defaults: UserDefaults, board: NSPasteboard) {
+        let folder = root.appendingPathComponent("Shots", isDirectory: true)
+        let directory = root.appendingPathComponent("ShotStore")
+        let workspace = Workspace(directory: directory, defaults: defaults, pasteboard: board)
+        defer { workspace.watchScreenshots(in: nil); workspace.stopTimer() }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard let data = NSImage(systemSymbolName: "leaf.fill", accessibilityDescription: nil)?.tiffRepresentation,
+                  let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) else {
+                check("截图样本生成", false); return
+            }
+            let marker = try PropertyListSerialization.data(fromPropertyList: true, format: .binary, options: 0)
+            func mark(_ url: URL) throws {
+                let result = marker.withUnsafeBytes {
+                    setxattr(url.path, "com.apple.metadata:kMDItemIsScreenCapture", $0.baseAddress, $0.count, 0, 0)
+                }
+                if result != 0 { throw POSIXError(.EIO) }
+            }
+            func shot(_ name: String) throws -> URL {
+                let url = folder.appendingPathComponent(name)
+                try png.write(to: url, options: .atomic)
+                try mark(url)
+                return url
+            }
+            let old = try shot("old.png")
+            board.clearContents(); board.setString("untouched", forType: .string)
+            workspace.watchScreenshots(in: folder)
+            pump(0.1)
+            try mark(old)
+            try png.write(to: folder.appendingPathComponent("Screenshot 2026.png"))
+            let temp = try shot(".pending.png")
+            let final = folder.appendingPathComponent("区域截图.png")
+            try fm.moveItem(at: temp, to: final)
+            let second = try shot("Full Screen.png")
+            let end = Date().addingTimeInterval(3)
+            while workspace.files.count < 2 && Date() < end { pump(0.05) }
+            check("系统截图自动暂存：仅新截图，兼容隐藏文件改名与连续截图",
+                  Set(workspace.files.map(\.name)) == [final.lastPathComponent, second.lastPathComponent] && workspace.files.count == 2)
+            check("自动暂存不改变剪贴板或原文件", board.string(forType: .string) == "untouched" && (try? Data(contentsOf: final)) == png)
+            let reopened = Workspace(directory: directory, defaults: defaults, pasteboard: board)
+            check("自动暂存的截图重启保留引用", reopened.files.count == 2 && reopened.files.allSatisfy { $0.resolve() != nil })
+            workspace.remove(Set(workspace.files.map(\.id)))
+            try mark(final)
+            pump(0.65)
+            check("清空后同一截图不因属性更新再次暂存", workspace.files.isEmpty && fm.fileExists(atPath: final.path))
+            workspace.screenshotsEnabled = false
+            _ = try shot("off.png")
+            pump(0.5)
+            check("截图开关关闭并持久化", workspace.files.isEmpty && defaults.object(forKey: "tools.screenshotsEnabled") as? Bool == false)
+            workspace.shelfEnabled = false
+            workspace.screenshotsEnabled = true
+            _ = try shot("no-shelf.png")
+            pump(0.5)
+            check("暂存区停用时不监听截图", workspace.files.isEmpty)
+        } catch { check("模拟截图事件", false, String(describing: error)) }
+    }
+
+    /// 所有剪贴板断言只使用进程专用的粘贴板与临时目录，不触碰系统复制内容。
+    private static func verifyWorkspace(layout: PanelLayout, service: MonitorService) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LiteStats-\(UUID().uuidString)")
+        let suite = "test.tools.\(UUID().uuidString)"
+        let board = NSPasteboard.withUniqueName()
+        guard let defaults = UserDefaults(suiteName: suite) else { return }
+        defer {
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let workspace = Workspace(directory: root.appendingPathComponent("Local"), defaults: defaults, pasteboard: board)
+        defer { workspace.stopTimer() }
+        let examples = root.appendingPathComponent("Travel")
+        let note = examples.appendingPathComponent("Travel Notes.txt")
+        let folder = examples.appendingPathComponent("Photos")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try "Sample file".write(to: note, atomically: true, encoding: .utf8)
+        } catch { check("文件测试数据准备", false); return }
+        board.clearContents()
+        _ = board.writeObjects([note as NSURL, folder as NSURL])
+        let urls = Workspace.fileURLs(board)
+        check("从拖放板取得文件和目录", urls.count == 2 && workspace.stage(urls))
+        if let id = workspace.files.first?.id {
+            workspace.completeExport(ids: [id], operation: [])
+            check("拖出取消保留文件", workspace.files.count == 2)
+            workspace.completeExport(ids: [id], operation: .copy)
+            check("拖出成功仅移除暂存引用", workspace.files.count == 1 && FileManager.default.fileExists(atPath: note.path))
+            _ = workspace.stage([note])
+        }
+        let top = layout.geometry.screenTop - layout.bandHeight
+        let x = layout.geometry.anchorX
+        check("文件接近时先提示、再展开、远离时撤销",
+              FileApproach.phase(at: CGPoint(x: x, y: top - 102), layout: layout) == .hint &&
+              FileApproach.phase(at: CGPoint(x: x, y: top - 30), layout: layout) == .receive &&
+              FileApproach.phase(at: CGPoint(x: x, y: top - 330), layout: layout) == .far)
+        check("剪贴板默认不记录，仅首次提供开启入口", !workspace.recording && !workspace.clipboardConfigured && workspace.clips.isEmpty)
+        workspace.setRecording(true)
+        check("开启后悬浮窗不再提供记录开关", workspace.clipboardConfigured && workspace.recording)
+        workspace.captureChange()
+        check("开启不补录旧内容", workspace.clips.isEmpty)
+        board.clearContents()
+        board.setString("private sample", forType: .string)
+        board.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        workspace.captureChange()
+        check("跳过明确标记的敏感文本", workspace.clips.isEmpty)
+        for value in ["Design notes", "https://example.org/", "let message = \"Hello\"\n"] {
+            board.clearContents(); board.setString(value, forType: .string); workspace.captureChange()
+        }
+        if let item = workspace.clips.first {
+            workspace.favorite(item.id)
+            workspace.copy(item)
+            workspace.captureChange()
+            check("代码格式与换行无损，复制自身不重复记录", board.string(forType: .string) == "let message = \"Hello\"\n" && workspace.clips.count == 3)
+        }
+        board.clearContents(); _ = board.writeObjects([note as NSURL, folder as NSURL]); workspace.captureChange()
+        board.clearContents()
+        if let icon = NSImage(systemSymbolName: "leaf.fill", accessibilityDescription: nil)?.tiffRepresentation {
+            board.setData(icon, forType: .tiff); workspace.captureChange()
+        }
+        check("五类内容均可记录", workspace.clips.map(\.kind) == [.image, .files, .code, .link, .text])
+        if let item = workspace.clips.first {
+            workspace.copy(item)
+            check("图片缩略图与原始数据回写", workspace.thumbnail(item) != nil && board.data(forType: .tiff) != nil)
+        }
+        workspace.setRecording(false)
+        board.clearContents(); board.setString("ignored", forType: .string); workspace.captureChange()
+        check("暂停停止采集", workspace.clips.count == 5)
+        let restored = Workspace(directory: root.appendingPathComponent("Local"), defaults: defaults, pasteboard: board)
+        check("设置暂停后重启不会再次引导或自动恢复", restored.clipboardConfigured && !restored.recording)
+        check("重启保留引用和收藏", restored.files.count == 2 && restored.clips.filter(\.favorite).count == 1)
+        let controller = NotchPanelController(layout: layout, service: service, workspace: restored)
+        controller.hoverEnabled = false
+        controller.start()
+        controller.forceState(.expanded, animated: false)
+        check("重新展开时有文件默认进入暂存", controller.presentation.page == .shelf)
+        controller.forceState(.collapsed, animated: false)
+        controller.show(.clipboard)
+        check("明确打开剪贴板时不被暂存抢占", controller.presentation.page == .clipboard)
+        controller.forceState(.collapsed, animated: false)
+        controller.presentation.isPinned = false
+        restored.shelfEnabled = false
+        controller.forceState(.expanded, animated: false)
+        check("暂存关闭时默认进入监控", controller.presentation.page == .monitor)
+        restored.shelfEnabled = true
+        for (page, name) in [(PanelPresentation.Page.monitor, "tools-monitor"), (.shelf, "shelf"), (.clipboard, "clipboard")] {
+            controller.presentation.page = page
+            pump(0.25)
+            if let bitmap = controller.renderContentBitmap() {
+                check("工具面板绘制：" + name, maxAlpha(bitmap) == 255)
+                dump(bitmap, suffix: name)
+            } else { check("工具面板绘制：" + name, false) }
+        }
+        let prefs = Preferences(defaults: defaults)
+        let normal = AppDelegate.standardLayout(geometry: layout.geometry, preferences: prefs)
+        for scale in [0.75, 1.25, 1.50] {
+            prefs.panelScale = scale
+            let adjusted = AppDelegate.standardLayout(geometry: layout.geometry, preferences: prefs)
+            controller.applyLayout(adjusted)
+            controller.presentation.page = .shelf
+            pump(0.15)
+            check("缩放 \(Int(scale * 100))% 保持刘海、中心和命中区域一致",
+                  adjusted.collapsedFrame == normal.collapsedFrame && adjusted.expandedFrame.contains(adjusted.collapsedFrame)
+                  && abs(adjusted.bodyRect.midX + adjusted.expandedFrame.minX - layout.geometry.anchorX) < 0.5
+                  && abs(controller.windowFrame.width - adjusted.expandedFrame.width) <= 1
+                  && adjusted.keepsExpanded(point: CGPoint(x: layout.geometry.anchorX, y: controller.windowFrame.minY + 2)))
+            if let bitmap = controller.renderContentBitmap() {
+                dump(bitmap, suffix: "scale-\(Int(scale * 100))")
+            }
+        }
+        let reread = Preferences(defaults: defaults)
+        check("悬浮窗缩放持久化", reread.panelScale == 1.5)
+        var changes = 0
+        reread.onScaleChange = { changes += 1 }
+        reread.panelScale = 0.1
+        reread.panelScale = 0.75
+        reread.panelScale = .nan
+        check("缩放值限幅且每次有效修改只更新一次", changes == 2 && reread.panelScale == 1)
+        let compact = CGRect(x: -480, y: -280, width: 480, height: 360)
+        let external = ScreenGeometry(displayID: 101, name: "small", screenFrame: compact, visibleFrame: compact,
+                                      menuBarHeight: 30, notchRect: ScreenGeometry.syntheticSlot(screenFrame: compact, menuBarHeight: 30),
+                                      hasPhysicalNotch: false, backingScale: 1)
+        let fitted = AppDelegate.standardLayout(geometry: external, preferences: prefs)
+        check("小屏按可用区域限制缩放", compact.contains(fitted.expandedFrame) && fitted.contentScale < 1.5)
+        prefs.panelScale = 0.75
+        prefs.earWidth = 160; prefs.leftIndicator = .cpu; prefs.rightIndicator = .memory
+        let mini = AppDelegate.standardLayout(geometry: external, preferences: prefs)
+        let shape = IslandShape(progress: 1, usesSlot: true, slot: mini.slotRectInExpandedWindow,
+                                notch: mini.notchRect, tab: mini.tabRect, body: mini.bodyRect,
+                                bodyRadius: mini.cornerRadius, tabRadius: Theme.tabCornerRadius)
+        check("最小面板小于最大圆槽时仍有完整轮廓", mini.panelWidth < mini.slotRect.width && nearlyEqual(shape.path(in: .zero).boundingRect, mini.bodyRect))
+        controller.applyLayout(layout)
+        let menu = StatusItemController(onOpenSettings: {}, onOpenHistory: {})
+        menu.rebuildMenu()
+        check("菜单仅保留历史、活动监视器、设置与退出", menu.menuTitles.filter { !$0.isEmpty }.count == 4 && !menu.menuTitles.contains(L("tools.fans")) && !menu.menuTitles.contains(L("tools.clipboard")) && !menu.menuTitles.contains(L("tools.shelf")))
+        menu.remove()
+        restored.remove(Set(restored.files.map(\.id)))
+        controller.forceState(.collapsed, animated: false)
+        controller.forceState(.expanded, animated: false)
+        check("清空后默认回监控，不改动原文件", controller.presentation.page == .monitor && FileManager.default.fileExists(atPath: note.path))
+        controller.presentation.page = .shelf
+        pump(0.15)
+        if let bitmap = controller.renderContentBitmap() { dump(bitmap, suffix: "shelf-empty") }
+        var draft = FanPlan(); draft.mode = .boost; draft.fixedRPM = 3694
+        defaults.set(try? JSONEncoder().encode(draft), forKey: "tools.fanDraft")
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            check("应用与辅助服务均可读取签名摘要", FanAuthorization.codeHash()?.count == 40 && FanAuthorization.codeHash(FanAuthorization.helper)?.count == 40)
+            check("风扇辅助程序摘要与主程序绑定", FanAuthorization.digest.map { FanAuthorization.matches(FanAuthorization.helper, digest: $0) } == true)
+        }
+        controller.show(.fans)
+        pump(0.4)
+        check("悬浮窗风扇页加载并迁移旧转速", controller.presentation.page == .fans && restored.fanSession.draft.fixedRPM == 3700)
+        for (mode, name) in [(FanPlan.Mode.boost, "fan-plan"), (.fixed, "fan-fixed"), (.automatic, "fan-system")] {
+            restored.fanSession.draft.mode = mode
+            pump(0.2)
+            if let bitmap = controller.renderContentBitmap() {
+                dump(bitmap, suffix: name)
+                check("悬浮窗风扇页绘制：" + name, maxAlpha(bitmap) == 255)
+            } else { check("悬浮窗风扇页绘制：" + name, false) }
+        }
+        controller.stop()
+        verifyImageRecall(root: root, defaults: defaults, board: board)
+        verifyFileImageRecall(root: root, defaults: defaults, board: board)
+        verifyScreenshotShelf(root: root, defaults: defaults, board: board)
+    }
+
     /// 历史统计：临时目录里的端到端（灌数据 → 汇总非空 → 清空归零 → 窗口能渲染）
     private static func verifyHistory(service: MonitorService) {
+        let adaptive = MonitorService()
+        adaptive.setIntervals(expanded: 0.5, collapsed: 10)
+        adaptive.setEventCapture(true)
+        check("疑似高负载时复用原计时器提速", adaptive.interval == 1)
+        adaptive.setEventCapture(false)
+        check("恢复后还原用户采样间隔", adaptive.interval == 10)
+        adaptive.setIntervals(expanded: 1, collapsed: 0.5)
+        adaptive.setEventCapture(true)
+        check("已有高频采样不降速", adaptive.interval == 0.5)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("litestats-selftest-history-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -554,12 +888,13 @@ enum SelfTest {
         }
         if let d10 = day(10, 10, hour: 9), let d10b = day(10, 10, hour: 15),
            let d11 = day(10, 11, hour: 9) {
-            func bucket(_ date: Date, cpu: Double, net: UInt64) -> HourlyBucket {
+            func bucket(_ date: Date, cpu: Double, net: UInt64, memory: Double = 0, seconds: Double = 60) -> HourlyBucket {
                 HourlyBucket(hourStart: date, cpuSeconds: cpu, gpuPercentAverage: 0,
-                             memoryBytesAverage: 0, networkIn: net, networkOut: 0, sampleCount: 30)
+                             memoryBytesAverage: memory, networkIn: net, networkOut: 0,
+                             sampleCount: 30, coveredSeconds: seconds)
             }
-            let hourly = [bucket(d10, cpu: 100, net: 1_000_000),
-                          bucket(d10b, cpu: 300, net: 2_000_000),
+            let hourly = [bucket(d10, cpu: 100, net: 1_000_000, memory: 8, seconds: 30),
+                          bucket(d10b, cpu: 300, net: 2_000_000, memory: 16, seconds: 90),
                           bucket(d11, cpu: 50, net: 500_000)]
 
             // 标题：单日按钟点、多日按月日（用户反馈过"10 号显示成 10:00"）
@@ -574,14 +909,15 @@ enum SelfTest {
             // 汇总：10 号 = 9 点 + 15 点 两个桶相加，11 号 单独一天
             let cpuDays = HistoryChartData.dailyTotals(hourly: hourly, metric: .cpu)
             let netDays = HistoryChartData.dailyTotals(hourly: hourly, metric: .network)
-            info("多日汇总（CPU）：" + cpuDays.map { "\(calendar.component(.day, from: $0.date))日=\(Int($0.total))" }.joined(separator: " "))
-            check("多日视图按天分组（3 个小时桶 → 2 天）", cpuDays.count == 2, "\(cpuDays.count) 天")
-            check("多日视图取的是当天总量（10 号 = 100 + 300）",
-                  cpuDays.first.map { abs($0.total - 400) < 0.001 } ?? false,
-                  String(describing: cpuDays.first?.total))
-            check("多日视图不丢小时（11 号 = 50）",
-                  cpuDays.last.map { abs($0.total - 50) < 0.001 } ?? false,
-                  String(describing: cpuDays.last?.total))
+            let memoryDays = HistoryChartData.dailyTotals(hourly: hourly, metric: .memory)
+            check("日历与趋势图内存按记录时长加权，不按拍数或小时相加", memoryDays.first?.total == 14)
+            check("多日视图按天分组（3 个小时桶 → 2 天）", cpuDays.count == 2)
+            check("CPU 按记录时长和核心数归一化", abs(HistoryMetric.cpu.aggregate(Array(hourly.prefix(2)), cores: 8) - 400 / 960) < 0.0001)
+            check("次日 CPU 不丢失", cpuDays.last?.total == 50 / 60 / Double(HistoryMetric.cores))
+            let match = HistoryReport.compare([hourly[2]], with: Array(hourly.prefix(2)), selection: .today,
+                                              now: d11.addingTimeInterval(3600))
+            check("比较只配对前一天相同的小时", match.previous == [hourly[0]] && match.current == [hourly[2]])
+            check("未结束的小时不与完整小时对比", HistoryReport.compare([hourly[2]], with: [hourly[0]], selection: .today, now: d11.addingTimeInterval(1200)).current.isEmpty)
             check("多日视图的流量同样按天汇总（10 号 = 3MB）",
                   netDays.first.map { $0.total == 3_000_000 } ?? false,
                   String(describing: netDays.first?.total))
@@ -615,46 +951,63 @@ enum SelfTest {
               && !CoreGridLayout.showsLabels(columnWidth: widths[32] ?? 0),
               String(format: "24核 %.1fpt / 32核 %.1fpt", widths[24] ?? 0, widths[32] ?? 0))
 
-        // 图表 24 槽位（纯函数）
-        let emptySlots = HistoryChartData.singleDaySlots(hourly: [], metric: .cpu)
-        check("今日时段图固定 24 个槽位（没有数据时也占位）",
-              emptySlots.count == 24 && emptySlots.allSatisfy { $0.isEmpty && $0.rawValue == 0 },
-              "\(emptySlots.count) 个")
-        check("时段标签是 00…23", emptySlots.first?.hour == 0 && emptySlots.last?.hour == 23,
-              "\(emptySlots.first?.hour ?? -1)…\(emptySlots.last?.hour ?? -1)")
-        if let day = Calendar.current.date(from: DateComponents(year: 2026, month: 10, day: 10, hour: 17)) {
-            let bucket = HourlyBucket(hourStart: day, cpuSeconds: 3600, gpuPercentAverage: 0.5,
-                                      memoryBytesAverage: 8_000_000_000, networkIn: 1_000_000,
-                                      networkOut: 500_000, sampleCount: 60)
-            let slots = HistoryChartData.singleDaySlots(hourly: [bucket], metric: .cpu)
-            check("只有 17 点有数据时，其余 23 个槽位为空",
-                  slots.filter { !$0.isEmpty }.count == 1 && slots[17].isPeak && !slots[17].isEmpty,
-                  "非空 \(slots.filter { !$0.isEmpty }.count) 个，峰值时刻 \(slots.firstIndex { $0.isPeak } ?? -1)")
+        if let day = day(10, 10, hour: 17) {
+            let range = HistorySelection.day(day).range(now: Date())
+            let empty = HistoryReport.slots(hours: [], range: range, singleDay: true)
+            check("普通日期保留 24 个空时段", empty.count == 24 && empty.allSatisfy(\.isEmpty))
+            let slots = HistoryReport.slots(hours: [HourlyBucket(hourStart: day, cpuSeconds: 0, gpuPercentAverage: 0, memoryBytesAverage: 0, networkIn: 0, networkOut: 0, sampleCount: 1, coveredSeconds: 2)], range: range, singleDay: true)
+            check("17 点有采样但负载为 0，不等同于无记录", slots.count == 24 && !slots[17].isEmpty && slots.filter(\.isEmpty).count == 23)
+            check("选中 17 点只查询 17:00–18:00", slots[17].id == day && slots[17].interval.end == day.addingTimeInterval(3600))
         }
 
-        // 灌入过去 6 天的少量数据，用来验证"近 7 天"视图（每天的值应该互不相同、按天成柱）
+        // 独立临时目录：模拟两周有空档的负载，覆盖同期比较与逐小时应用归属。
         let base = monitor.sample()
-        let today = Calendar.current.startOfDay(for: Date())
-        for dayOffset in 1...6 {
-            guard let dayStart = Calendar.current.date(byAdding: .day, value: -dayOffset, to: today) else { continue }
-            for hour in [9, 14, 20] {
-                guard let stamp = Calendar.current.date(byAdding: .hour, value: hour, to: dayStart) else { continue }
-                // 每天的量不同，方便肉眼确认柱子是按天分的
-                let factor = Double(7 - dayOffset)
+        let today = calendar.startOfDay(for: Date())
+        let now = Date()
+        for dayOffset in 0...13 {
+            guard let dayStart = calendar.date(byAdding: .day, value: -dayOffset, to: today) else { continue }
+            for hour in [7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21] {
+                guard let stamp = calendar.date(byAdding: .hour, value: hour, to: dayStart),
+                      stamp.addingTimeInterval(3600) <= now else { continue }
+                let factor = Double((hour * 5 + dayOffset * 7) % 13 + 1)
+                let load = (hour == 10 ? 0.51 : 0.05) + factor * 0.022
+                let cpu = CPUStats(total: load, user: load, system: 0, idle: 1 - load, perCore: [],
+                                   coreCount: HistoryMetric.cores, load1: 0, load5: 0, load15: 0)
                 let snapshot = SystemSnapshot(
-                    timestamp: stamp, cpu: base.cpu, memory: base.memory, gpu: base.gpu,
-                    network: NetworkStats(download: factor * 1_000_000, upload: factor * 100_000,
-                                          received: base.network.received + UInt64(factor * 3_000_000),
-                                          sent: base.network.sent + UInt64(factor * 300_000),
-                                          interfaceName: base.network.interfaceName,
-                                          isConnected: base.network.isConnected),
+                    timestamp: stamp, cpu: cpu, memory: base.memory, gpu: base.gpu,
+                    network: NetworkStats(download: factor * 12_000, upload: factor * 2_000,
+                                          received: 0, sent: 0, interfaceName: nil, isConnected: true),
                     disk: base.disk, uptime: base.uptime, thermalState: base.thermalState,
                     sampleIndex: 1, thermal: base.thermal)
                 store.record(snapshot: snapshot, interval: 3600)
+                let names = ["Xcode", "Safari", "WindowServer", "Finder", "Mail", "Music"]
+                let samples = names.enumerated().map { i, name in
+                    AppUsageSample(name: name, path: nil, cpuSeconds: load * 7200 / Double(i + 1),
+                                   memoryBytes: UInt64(2_200_000_000 / (i + 1)),
+                                   networkIn: UInt64(factor * (i == 1 ? 28_000_000 : 1_200_000)),
+                                   networkOut: UInt64(200_000 * (i + 1)))
+                }
+                store.record(appSamples: samples, at: stamp)
             }
         }
+        // 仅在临时库回放；与真实小时汇总共用记录路径。
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today) {
+            verifyEventRecording(store: store, day: yesterday, base: base)
+        }
         store.flush()
+        let demo = HistoryReport.load(store: store, selection: .last7Days, now: now)
+        check("近七天报告保留七个日期并找到可比时段", demo.slots.count == 7 && !demo.comparison.current.isEmpty)
+        if let yesterday = demo.slots.dropLast().last {
+            let detail = HistoryReport.load(store: store, selection: .day(yesterday.id), now: now)
+            let hour = detail.slots[10].interval
+            let apps = store.summary(from: hour.start, to: hour.end).apps
+            let xcode = apps.first { $0.name == "Xcode" }
+            let allDay = detail.summary.apps.first { $0.name == "Xcode" }
+            check("七天 → 昨天 → 10 点：应用 CPU 时间只计所选小时", xcode != nil && (xcode?.cpuSeconds ?? 0) < (allDay?.cpuSeconds ?? 0))
+            check("空白时段不会返回全天应用", store.summary(from: detail.slots[0].id, to: detail.slots[0].interval.end).apps.isEmpty)
+        }
         let weekSummary = store.lastDays(7)
+        check("乱序补录后汇总流量与逐小时累计一致", weekSummary.networkTotal == weekSummary.hourly.reduce(0) { $0 + $1.networkTotal })
         let weekDays = HistoryChartData.dailyTotals(hourly: weekSummary.hourly, metric: .network)
         info("近 7 天汇总：" + weekDays.map {
             "\(Calendar.current.component(.day, from: $0.date))日=\(String(format: "%.1f", $0.total / 1_048_576))MB"
@@ -740,6 +1093,15 @@ enum SelfTest {
                       String(format: "覆盖率 %.1f%%", weekCoverage * 100))
                 dump(weekBitmap, suffix: "history-week")
             }
+            let eventWindow = HistoryWindowController(store: store, initialSelection: .last7Days, showEvents: true)
+            eventWindow.present()
+            pump(0.5)
+            if let view = eventWindow.window?.contentView,
+               let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: image)
+                dump(image, suffix: "events")
+            }
+            eventWindow.close()
             weekController.close()
         } else {
             check("历史统计窗口离屏渲染可用", false, "contentView/bitmap 为 nil")
@@ -755,6 +1117,47 @@ enum SelfTest {
         } catch {
             check("清空历史数据", false, String(describing: error))
         }
+    }
+
+    private static func verifyEventRecording(store: HistoryStore, day: Date, base: SystemSnapshot) {
+        for hour in [10, 14, 16] {
+            let start = day.addingTimeInterval(Double(hour * 3600 + 17 * 60))
+            for i in 0...40 {
+                let stamp = start.addingTimeInterval(Double(i))
+                let high = (6..<(hour == 14 ? 21 : 30)).contains(i)
+                let cpuLoad = high && hour != 14 ? 0.86 + Double((i * 7) % 12) / 100 : 0.14 + Double(i % 6) / 50
+                let cpu = CPUStats(total: cpuLoad, user: cpuLoad, system: 0, idle: 1 - cpuLoad,
+                                   perCore: [], coreCount: HistoryMetric.cores, load1: 0, load5: 0, load15: 0)
+                let network = NetworkStats(download: high && hour == 14 ? 35_000_000 : 400_000,
+                                           upload: 50_000, received: 0, sent: 0, interfaceName: nil, isConnected: true)
+                let gpu = GPUStats(name: nil, utilization: high && hour == 16 ? 0.95 : 0.24,
+                                   inUseMemory: nil, allocatedMemory: nil)
+                let snapshot = SystemSnapshot(timestamp: stamp, cpu: cpu, memory: base.memory, gpu: gpu,
+                                              network: network, disk: nil, uptime: Double(i), thermalState: .nominal,
+                                              sampleIndex: i + 1)
+                store.record(snapshot: snapshot, interval: 1)
+                if i.isMultiple(of: 5) {
+                    let apps = [AppUsageSample(name: "Xcode", path: nil, cpuSeconds: 23.5, memoryBytes: 2_500_000_000, networkIn: 0, networkOut: 0),
+                                AppUsageSample(name: "Safari", path: nil, cpuSeconds: 1.2, memoryBytes: 3_000_000_000,
+                                               networkIn: hour == 14 ? 160_000_000 : 1_200_000, networkOut: 250_000)]
+                    store.record(appSamples: apps, at: stamp, cpuSince: stamp.addingTimeInterval(-5), networkSince: stamp.addingTimeInterval(-5))
+                }
+            }
+        }
+        let events = store.events(in: HistorySelection.day(day).range(now: Date()))
+        check("异常事件按时间倒序，CPU 和 GPU 同期只生成一条", events.count == 3 && events.first?.signals == [.cpu, .gpu])
+        guard let event = events.first else { return }
+        check("事件持续时间不含前后上下文", event.end.timeIntervalSince(event.start) == 24 && event.status == .recovered)
+        check("异常进程按指标分别归属", event.leaders[.cpu]?.name == "Xcode" && event.leaders[.network]?.name == "Safari")
+        let content = NSHostingView(rootView: LoadEventDetail(event: event))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: content.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = content
+        content.layoutSubtreeIfNeeded()
+        if let image = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+            content.cacheDisplay(in: content.bounds, to: image)
+            check("异常现场可离屏绘制", image.pixelsWide >= 600 && image.pixelsHigh >= 300 && maxAlpha(image) > 200)
+            dump(image, suffix: "event-detail")
+        } else { check("异常现场可离屏绘制", false) }
     }
 
     /// 常驻指示条验证：几何（黑耳放得下指示条、不越界/不覆盖刘海）+ 真实绘制 + 展开后自动隐藏
@@ -822,6 +1225,13 @@ enum SelfTest {
             let leftPoint = CGPoint(x: leftEar.midX, y: leftEar.height / 2)
             let rightPoint = CGPoint(x: rightEar.midX, y: rightEar.height / 2)
             let notchPoint = CGPoint(x: layout.collapsedFrame.width / 2, y: layout.collapsedFrame.height / 2)
+            if geometry.hasPhysicalNotch {
+                let y = layout.indicatorHeight - 0.5 / scale
+                check("左右耳最底一行像素不透底", [leftEar.midX, rightEar.midX].allSatisfy {
+                    alphaAt(bitmap, point: CGPoint(x: $0, y: y), scale: scale) >= 254
+                }, "高度 \(layout.indicatorHeight)pt / \(layout.indicatorHeight * scale)px")
+                check("耳高补偿最多两像素且不越过菜单栏", layout.indicatorHeight <= layout.bandHeight && (layout.indicatorHeight - notch.height) * scale <= 2.01)
+            }
             let leftAlpha = alphaAt(bitmap, point: leftPoint, scale: scale)
             let rightAlpha = alphaAt(bitmap, point: rightPoint, scale: scale)
             let notchAlpha = alphaAt(bitmap, point: notchPoint, scale: scale)
@@ -833,6 +1243,14 @@ enum SelfTest {
             check("左耳已绘制出指示条", leftCover > 0.80)
             check("右耳已绘制出指示条", rightCover > 0.80)
             check("刘海正上方保持透明（没有画成整条黑带）", notchAlpha < 24, "alpha=\(notchAlpha)")
+            if geometry.hasPhysicalNotch {
+                let joinWidth = min(12, notch.height / 2, notch.width / 4)
+                let seams = [leftEar.maxX, rightEar.minX - joinWidth]
+                check("左右耳与刘海交界整段不透底", seams.allSatisfy { x in
+                    let strip = CGRect(x: x, y: 0, width: joinWidth, height: notch.height)
+                    return alphaCoverage(bitmap, region: strip, scale: scale, threshold: 254) == 1
+                })
+            }
             dump(bitmap, suffix: "indicators")
 
         // 无刘海屏的圆槽：真的渲染一张图出来（收起态长什么样全靠它）
@@ -1011,12 +1429,11 @@ enum SelfTest {
         pump(0.3)
 
         func renderedEarWidth() -> CGFloat {
-            guard let bitmap = controller.renderContentBitmap() else { return -1 }
-            let scale = CGFloat(bitmap.pixelsWide) / max(layout.collapsedFrame.width, 1)
-            // 只看左半侧（刘海左边那块），量它非透明像素的宽度
-            let probe = CGRect(x: 0, y: 0, width: layout.collapsedLeftEarRect.width,
-                               height: layout.collapsedFrame.height)
-            // 阈值必须高：展开态面板体的阴影（alpha≈38）会落进这一带
+            guard let bitmap = controller.renderContentBitmap(indicatorOnly: true) else { return -1 }
+            let frame = controller.windowFrame
+            let scale = CGFloat(bitmap.pixelsWide) / max(frame.width, 1)
+            let left = geometry.notchRect.minX - frame.minX
+            let probe = CGRect(x: left - layout.earWidth, y: 0, width: layout.earWidth, height: layout.bandHeight)
             guard let bounds = alphaBounds(bitmap, region: probe, scale: scale, threshold: 200) else { return 0 }
             return bounds.width
         }
@@ -1028,19 +1445,21 @@ enum SelfTest {
         // 量的不只是宽度，还有它相对刘海的位置：
         // 内边缘必须钉在刘海边缘（固定），收缩时**外边缘**往里收。
         func renderedEarBox() -> CGRect? {
-            guard let bitmap = controller.renderContentBitmap() else { return nil }
+            guard let bitmap = controller.renderContentBitmap(indicatorOnly: true) else { return nil }
             let frame = controller.windowFrame
             let scale = CGFloat(bitmap.pixelsWide) / max(frame.width, 1)
             let notchLeft = geometry.notchRect.minX - frame.minX
-            // 探测区要越过刘海边缘一点：黑耳内侧会故意多画 12pt 去填刘海的圆角
-            let probe = CGRect(x: max(0, notchLeft - layout.earWidth - 6), y: 0,
-                               width: layout.earWidth + 20, height: max(4, layout.bandHeight - 4))
+            // 测到背景实际结束位置，而不是把探测区边界误认成锚点。
+            let startX = max(0, notchLeft - layout.earWidth - 6)
+            let probe = CGRect(x: startX, y: 0, width: notchLeft + geometry.notchRect.width / 2 - startX,
+                               height: max(4, layout.bandHeight - 4))
             return alphaBounds(bitmap, region: probe, scale: scale, threshold: 200)
         }
+        let overlap = min(layout.indicatorHeight / 2, geometry.notchRect.width / 4)
         if let box = renderedEarBox() {
             let notchLeft = geometry.notchRect.minX - controller.windowFrame.minX
             check("收起态左耳内边缘贴在刘海左边缘（锚点正确）",
-                  abs(box.maxX - notchLeft) < 4, "内边缘 \(Int(box.maxX)) vs 刘海 \(Int(notchLeft))")
+                  abs(box.maxX - notchLeft - overlap) < 2, "内边缘 \(Int(box.maxX)) vs 刘海 \(Int(notchLeft))")
         }
 
         // 展开：采样耳朵宽度，必须是"逐渐收进去"而不是瞬间消失
@@ -1073,14 +1492,9 @@ enum SelfTest {
             }
         }
         info("各进度下「内边缘 - 刘海边缘」的偏差：\(innerEdges.map { Int($0) })")
-        // 判据：1) 全程恒定（内边缘不移动）；2) 停在刘海边缘附近（允许故意越过 12pt 填圆角）。
-        // 若锚点错了（按窗口边缘起画），这里会看到偏差随时间从 ~12 一路涨到 earWidth。
         let spread = (innerEdges.max() ?? 0) - (innerEdges.min() ?? 0)
         check("收缩全程内边缘不移动（钉在刘海边缘，不会朝屏幕外缩）",
-              // 判定要点是"恒定"：锚点若错（按窗口边缘起画），偏差会随进度一路涨到耳宽。
-              // 允许一个小常量偏移 —— 那是黑耳刻意越过刘海边缘、去填刘海圆角的部分。
-              innerEdges.count >= 3 && spread <= 2
-              && innerEdges.allSatisfy { $0 > -4 && $0 < layout.earWidth * 0.35 },
+              innerEdges.count == 4 && spread <= 2 && innerEdges.allSatisfy { abs($0 - overlap) < 2 },
               "偏差 \(innerEdges.map { Int($0) })，波动 \(Int(spread))")
         check("展开结束时耳朵已完全收起", (shrinking.last ?? 99) < 6, "末值 \(shrinking.last ?? -1)")
 

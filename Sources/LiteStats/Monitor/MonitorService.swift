@@ -53,7 +53,8 @@ final class MonitorService {
     }
 
     /// 每拍数据到达时回调。常驻指示条走这条路（纯 AppKit 绘制，不经过 SwiftUI）。
-    var onSnapshot: ((SystemSnapshot) -> Void)?
+    var onSnapshot: ((SystemSnapshot, TimeInterval) -> Void)?
+    private var previousUptime: TimeInterval?
 
     private let monitor: SystemMonitor
     private let queue = DispatchQueue(label: "com.litestats.sampler", qos: .utility)
@@ -78,7 +79,19 @@ final class MonitorService {
     }
 
     var coreCount: Int { monitor.coreCount }
-    var interval: TimeInterval { isPanelExpanded ? intervalExpanded : intervalCollapsed }
+    var onSuspend: (() -> Void)?
+    private var capturingEvent = false
+    var interval: TimeInterval {
+        let normal = isPanelExpanded ? intervalExpanded : intervalCollapsed
+        return capturingEvent ? min(1, normal) : normal
+    }
+
+    /// 复用原定时器；用户已选 0.5s/1s 时不重建、不降速。
+    func setEventCapture(_ enabled: Bool) {
+        let before = interval
+        capturingEvent = enabled
+        if interval != before { restartTimer() }
+    }
 
     /// 是否有人在看温度/风扇（面板展开，或指示条选了温度/风扇）。
     ///
@@ -116,6 +129,9 @@ final class MonitorService {
         timer?.cancel()
         timer = nil
         started = false
+        previousUptime = nil
+        capturingEvent = false
+        onSuspend?()
     }
 
     private func restartTimer() {
@@ -158,7 +174,10 @@ final class MonitorService {
         gpuHistory.append(snap.gpu.utilization ?? 0)
         downHistory.append(snap.network.download)
         upHistory.append(snap.network.upload)
-        onSnapshot?(snap)
+        // 变频、悬浮补拍时实际间隔并非配置值。启动和唤醒首拍只建立基线。
+        let elapsed = previousUptime.map { snap.uptime - $0 } ?? 0
+        if started { previousUptime = snap.uptime }
+        onSnapshot?(snap, elapsed)
     }
 
     @objc private func systemWillSleep() {

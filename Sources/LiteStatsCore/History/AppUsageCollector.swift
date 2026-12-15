@@ -40,6 +40,8 @@ public final class AppUsageCollector: @unchecked Sendable {
     private let nettopPath: String
     private let nettopEveryNSamples: Int
 
+    private var lastProcessAt: Date?
+    private var lastNetworkAt: Date?
     private var samplesTaken = 0
     private var nettopRuns = 0
     private var processBaseline: [ProcessKey: (cpuSeconds: Double, memoryBytes: UInt64)] = [:]
@@ -61,11 +63,20 @@ public final class AppUsageCollector: @unchecked Sendable {
     /// 采一次，返回**自上次调用以来的增量**。
     /// 第一次调用只建立基线、返回空数组（这是契约行为，不是"没采到"）。
     public func sample() -> [AppUsageSample] {
+        sampleForHistory(forceNetwork: false).samples
+    }
+
+    /// 分别携带 CPU 与流量基线，避免把事件开始前的累计流量归给本次事件。
+    public func sampleForHistory(forceNetwork: Bool) -> (samples: [AppUsageSample], at: Date, cpuSince: Date?, networkSince: Date?) {
         lock.lock()
         defer { lock.unlock() }
 
         samplesTaken += 1
         let isBaseline = samplesTaken == 1
+        let now = Date()
+        let cpuSince = lastProcessAt
+        lastProcessAt = now
+        var networkSince: Date?
 
         // MARK: CPU / 内存（每拍）
         let counters = ProcessSampler.sample()
@@ -94,18 +105,24 @@ public final class AppUsageCollector: @unchecked Sendable {
         }
 
         // MARK: 网络（每 N 拍）
-        if (samplesTaken - 1) % nettopEveryNSamples == 0 {
+        if forceNetwork || (samplesTaken - 1) % nettopEveryNSamples == 0 {
+            let before = nettopRuns
             runNettopLocked(namesByPid: namesByPid, into: &aggregates)
+            if nettopRuns != before {
+                networkSince = lastNetworkAt
+                lastNetworkAt = now
+            }
         }
 
         processBaseline = nextProcessBaseline
-        guard !isBaseline else { return [] }
+        guard !isBaseline else { return ([], now, nil, nil) }
 
-        return aggregates.map { name, value in
+        let samples = aggregates.map { name, value in
             AppUsageSample(name: name, path: value.path, cpuSeconds: value.cpuSeconds,
                            memoryBytes: value.memoryBytes,
                            networkIn: value.networkIn, networkOut: value.networkOut)
         }.sorted { $0.name < $1.name }     // 顺序稳定，便于测试与 diff
+        return (samples, now, cpuSince, networkSince)
     }
 
     /// 清空基线：下一次 `sample()` 重新当基线（返回空数组）。
@@ -113,6 +130,8 @@ public final class AppUsageCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         samplesTaken = 0
+        lastProcessAt = nil
+        lastNetworkAt = nil
         nettopRuns = 0
         processBaseline.removeAll()
         netBaseline.removeAll()

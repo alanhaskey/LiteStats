@@ -74,6 +74,7 @@ final class Preferences {
         static let collapsedInterval = "collapsedInterval"
         static let showMenuBarItem = "showMenuBarItem"
         static let earWidth = "earWidth"
+        static let panelScale = "panelScale"
         static let leftIndicator = "leftIndicator"
         static let rightIndicator = "rightIndicator"
         static let launchAtLogin = "launchAtLogin"
@@ -92,6 +93,25 @@ final class Preferences {
     var collapsedInterval: Double {
         didSet { defaults.set(collapsedInterval, forKey: Key.collapsedInterval); onChange?() }
     }
+
+    static let scaleRange = 0.75...1.5
+    private static func clampedScale(_ value: Double) -> Double {
+        guard value.isFinite else { return 1 }
+        return min(scaleRange.upperBound, max(scaleRange.lowerBound, value))
+    }
+    private var storedScale: Double
+    var panelScale: Double {
+        get { storedScale }
+        set {
+            let scale = Self.clampedScale(newValue)
+            guard scale != storedScale else { return }
+            storedScale = scale
+            defaults.set(scale, forKey: Key.panelScale)
+            onScaleChange?()
+        }
+    }
+    /// 滑块只需更新窗口几何，不重启采样器。
+    var onScaleChange: (() -> Void)?
 
     /// 刘海两侧黑耳的**统一长度**（pt）。两侧一样长、与显示内容无关，内容在其中居中。
     /// 之前是按内容长度自适应，导致换一个指标耳朵就变长变短，看起来很不稳定。
@@ -150,6 +170,7 @@ final class Preferences {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        storedScale = Self.clampedScale(defaults.object(forKey: Key.panelScale) as? Double ?? 1)
         let expanded = defaults.double(forKey: Key.expandedInterval)
         let collapsed = defaults.double(forKey: Key.collapsedInterval)
         self.expandedInterval = expanded > 0 ? expanded : 1.0

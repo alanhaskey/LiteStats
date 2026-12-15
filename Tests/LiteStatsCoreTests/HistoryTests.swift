@@ -29,7 +29,8 @@ private func makeSnapshot(at date: Date,
                           gpuUtilization: Double? = 0.25,
                           download: Double = 1000,
                           upload: Double = 500,
-                          cpuTemperature: Double? = 50) -> SystemSnapshot {
+                          cpuTemperature: Double? = 50,
+                          thermalState: ProcessInfo.ThermalState = .nominal) -> SystemSnapshot {
     let cpu = CPUStats(total: cpuTotal, user: cpuTotal, system: 0, idle: 1 - cpuTotal,
                        perCore: [Double](repeating: cpuTotal, count: coreCount),
                        coreCount: coreCount, load1: 1, load5: 1, load15: 1)
@@ -46,7 +47,7 @@ private func makeSnapshot(at date: Date,
                                readMillis: 0)
     return SystemSnapshot(timestamp: date, cpu: cpu, memory: memory, gpu: gpu,
                           network: network, disk: nil, uptime: 100,
-                          thermalState: .nominal, sampleIndex: 1, thermal: thermal)
+                          thermalState: thermalState, sampleIndex: 1, thermal: thermal)
 }
 
 /// 本地日历里的一个确定时刻（用 Calendar.current 造，避免测试自己引入时区错误）。
@@ -93,10 +94,30 @@ struct HistoryMinuteAggregationTests {
         let bucket = try #require(summary.hourly.first)
         #expect(bucket.hourStart == localDate(year: 2025, month: 6, day: 10, hour: 13))
         #expect(bucket.sampleCount == 4)
+        #expect(bucket.coveredSeconds == 4)
         // 4 拍 × (0.5 × 1s × 4 核) = 8 CPU 秒
         #expect(abs(bucket.cpuSeconds - 8) < 1e-9)
         #expect(abs(summary.cpuSeconds - 8) < 1e-9)
         #expect(abs(bucket.gpuPercentAverage - 0.25) < 1e-9)
+    }
+
+    @Test func backfilledHoursDoNotDoubleCountDayTotals() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeDirectory(directory) }
+        let store = try HistoryStore(directory: directory)
+        let today = Calendar.current.startOfDay(for: Date())
+        let yesterday = try #require(Calendar.current.date(byAdding: .day, value: -1, to: today))
+        for (day, duration) in [(today, 1.0), (yesterday, 2.0), (today, 3.0), (yesterday, 4.0)] {
+            store.record(snapshot: makeSnapshot(at: day), interval: duration)
+        }
+        store.flush()
+        for reader in [store, try HistoryStore(directory: directory)] {
+            let summary = reader.summary(from: yesterday, to: today.addingTimeInterval(3600))
+            #expect(summary.hourly.compactMap(\.coveredSeconds) == [6, 4])
+            #expect(summary.trackDuration == 10)
+            #expect(summary.networkIn == 10_000)
+            #expect(summary.cpuSeconds == 20)
+        }
     }
 
     @Test func unknownGPUDegradesToZeroInsteadOfPollutingAverage() throws {
@@ -436,6 +457,37 @@ struct HistoryResetTests {
 @Suite("历史：应用聚合与排序")
 struct HistoryAppUsageTests {
 
+    @Test func hourlyDrillDownAndDailyFallbackNeverMixScopes() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeDirectory(directory) }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let old = try #require(calendar.date(byAdding: .day, value: -12, to: today))
+        let store = try HistoryStore(directory: directory)
+        for day in [old, today] {
+            for (hour, cpu, memory) in [(9, 20.0, UInt64(900_000_000)), (15, 5.0, UInt64(500_000_000))] {
+                let date = day.addingTimeInterval(TimeInterval(hour * 3600))
+                store.record(appSamples: [AppUsageSample(name: "Editor", path: nil, cpuSeconds: cpu,
+                    memoryBytes: memory, networkIn: UInt64(hour), networkOut: 50)], at: date)
+            }
+        }
+        store.flush()
+        let reopened = try HistoryStore(directory: directory)
+        for day in [old, today] {
+            let end = try #require(calendar.date(byAdding: .day, value: 1, to: day))
+            let app = try #require(reopened.summary(from: day, to: end).apps.first)
+            #expect(app.cpuSeconds == 25)
+            #expect(app.networkIn == 24 && app.networkOut == 100)
+            #expect(app.peakMemoryBytes == 900_000_000 && app.sampleCount == 2)
+        }
+        let hour = today.addingTimeInterval(15 * 3600)
+        let afternoon = reopened.summary(from: hour, to: hour.addingTimeInterval(3600))
+        #expect(afternoon.apps.first?.cpuSeconds == 5)
+        #expect(afternoon.apps.first?.peakMemoryBytes == 500_000_000)
+        #expect(reopened.summary(from: old, to: old.addingTimeInterval(3600)).apps.isEmpty)
+        #expect(reopened.summary(from: today, to: today.addingTimeInterval(3600)).apps.isEmpty)
+    }
+
     @Test func appSamplesAggregateAndSortByImpact() throws {
         let directory = try makeTemporaryDirectory()
         defer { removeDirectory(directory) }
@@ -747,5 +799,148 @@ struct HistoryStorageTests {
         let reopened = try HistoryStore(directory: directory)
         #expect(reopened.debugRecordCounts.hours == 1, "残缺尾巴必须被忽略，不能算成一条记录")
         #expect(reopened.today(now: now.addingTimeInterval(1)).networkIn == 100)
+    }
+}
+
+@Suite("历史：异常事件")
+struct HistoryEventTests {
+    private let start = Date().addingTimeInterval(-3600)
+    private func time(_ offset: Int) -> Date { start.addingTimeInterval(Double(offset)) }
+    private var range: DateInterval { DateInterval(start: time(-100), end: time(4000)) }
+
+    @Test func debounceRecoveryAndCrossBoundaryQuery() throws {
+        let folder = try makeTemporaryDirectory()
+        defer { removeDirectory(folder) }
+        let store = try HistoryStore(directory: folder)
+        for i in 0..<6 { store.record(snapshot: makeSnapshot(at: time(i), cpuTotal: i < 4 ? 0.96 : 0.2), interval: 1) }
+        #expect(store.events(in: range).isEmpty)
+        #expect(!store.wantsFastSamples)
+        for i in 6...11 { store.record(snapshot: makeSnapshot(at: time(i), cpuTotal: 0.86), interval: 1) }
+        #expect(store.wantsFastSamples)
+        #expect(store.events(in: range).first?.status == .recording)
+        for i in 12...26 {
+            let cpu = i == 16 ? 0.99 : (i == 17 ? 0.77 : 0.3)
+            store.record(snapshot: makeSnapshot(at: time(i), cpuTotal: cpu), interval: 1)
+        }
+        let event = try #require(store.events(in: range).first)
+        #expect(event.start == time(6) && event.end == time(18))
+        #expect(event.points.first!.time < event.start && event.points.last!.time > event.end)
+        #expect(event.status == .recovered && event.peaks[.cpu]?.cpu == 0.99)
+        #expect(store.events(in: DateInterval(start: time(9), end: time(13))).count == 1)
+        #expect(store.events(in: DateInterval(start: time(18), end: time(22))).isEmpty)
+        #expect(!store.wantsFastSamples)
+        store.flush()
+        let reopened = try HistoryStore(directory: folder)
+        #expect(reopened.events(in: range).first?.id == event.id)
+        #expect(reopened.events(in: range).first?.signals == [.cpu])
+    }
+
+    @Test func correlatesOnlyValidIntervalsAndDoesNotMixApplicationHistory() throws {
+        let folder = try makeTemporaryDirectory()
+        defer { removeDirectory(folder) }
+        let store = try HistoryStore(directory: folder)
+        for i in 0...12 {
+            store.record(snapshot: makeSnapshot(at: time(i), cpuTotal: 0.91, memoryUsed: 15_000_000_000,
+                                                gpuUtilization: 0.96, download: 25 * 1_048_576), interval: 1)
+            if i == 3 || i == 9 {
+                let since = time(i - 5)
+                let sample = AppUsageSample(name: i == 3 ? "Before" : "During", path: "/private/test",
+                                            cpuSeconds: i == 3 ? 99 : 10, memoryBytes: UInt64(i * 1000),
+                                            networkIn: i == 3 ? 50_000_000 : 5000, networkOut: 0)
+                store.record(appSamples: [sample], at: time(i), cpuSince: since, networkSince: since)
+            }
+        }
+        #expect(store.wantsNetworkSample)
+        let event = try #require(store.events(in: range).first)
+        #expect(Set(event.signals) == [.cpu, .gpu, .memory, .network])
+        #expect(event.leaders[.cpu]?.name == "During" && event.leaders[.cpu]?.value == 2)
+        #expect(event.leaders[.network]?.value == 1000)
+        #expect(event.leaders[.memory]?.value == 9000)
+        #expect(store.summary(from: range.start, to: range.end).apps.map(\.cpuSeconds).reduce(0, +) == 109)
+        store.interruptEvent()
+        store.flush()
+        let reopened = try HistoryStore(directory: folder)
+        #expect(reopened.events(in: range).first?.status == .interrupted)
+        #expect(reopened.events(in: range).first?.leaders[.cpu]?.name == "During")
+        #expect(!store.wantsFastSamples)
+    }
+
+    @Test func longTasksHaveBoundedDetailAndKeepExactPeaks() throws {
+        var detector = LoadEventDetector()
+        for i in 0...1800 {
+            _ = detector.record(makeSnapshot(at: time(i), cpuTotal: i == 101 ? 1 : 0.9), interval: 1)
+        }
+        let event = try #require(detector.active)
+        #expect(event.points.count <= 80)
+        #expect(event.peaks[.cpu]?.time == time(101))
+        #expect(!detector.wantsFastSamples)
+        let ended = detector.record(makeSnapshot(at: time(1900), cpuTotal: 1), interval: 1)
+        #expect(ended?.status == .interrupted && ended?.end == time(1800))
+        #expect(detector.active == nil)
+    }
+
+    @Test func thermalPressureUsesSystemStateAndEachSignalHasItsOwnClock() throws {
+        var detector = LoadEventDetector()
+        for i in 0...8 {
+            _ = detector.record(makeSnapshot(at: time(i), cpuTotal: i < 4 ? 0.99 : 0.1,
+                                              gpuUtilization: nil, cpuTemperature: 99,
+                                              thermalState: i < 4 ? .nominal : .serious), interval: 1)
+        }
+        #expect(detector.active == nil)
+        _ = detector.record(makeSnapshot(at: time(9), gpuUtilization: nil, cpuTemperature: nil, thermalState: .critical), interval: 1)
+        let event = try #require(detector.active)
+        #expect(event.signals == [.thermal] && event.start == time(4))
+        #expect(event.peaks[.gpu] == nil && event.leaders.isEmpty)
+    }
+
+    @Test func recoveryDoesNotEraseNewSignalAndLongTasksKeepRecoveryTrace() throws {
+        var detector = LoadEventDetector()
+        for i in 0...1000 {
+            _ = detector.record(makeSnapshot(at: time(i), cpuTotal: 0.95), interval: 1)
+        }
+        var result: LoadEvent?
+        for i in 1001...1012 {
+            let saved = detector.record(makeSnapshot(at: time(i), cpuTotal: 0.2,
+                                        download: i >= 1007 ? 30_000_000 : 0), interval: 1)
+            if saved?.status == .recovered { result = saved }
+        }
+        let finished = try #require(result)
+        #expect(finished.end == time(1001))
+        #expect(finished.points.last!.time > finished.end)
+        #expect(detector.active?.start == time(1007) && detector.active?.signals == [.network])
+    }
+
+    @Test func resetDropsQueuedCheckpointsAndCandidateState() throws {
+        let folder = try makeTemporaryDirectory()
+        defer { removeDirectory(folder) }
+        let store = try HistoryStore(directory: folder)
+        for i in 0...7 { store.record(snapshot: makeSnapshot(at: time(i), cpuTotal: 0.9), interval: 1) }
+        try store.resetAll()
+        #expect(!store.wantsFastSamples && store.events(in: range).isEmpty)
+        #expect(store.storageBytes == 0)
+        let reopened = try HistoryStore(directory: folder)
+        #expect(reopened.events(in: range).isEmpty)
+    }
+
+    @Test func checkpointRecoveryAndRetentionAreBounded() throws {
+        let folder = try makeTemporaryDirectory()
+        defer { removeDirectory(folder) }
+        let store = try HistoryStore(directory: folder)
+        for i in 0...(LoadEventJournal.limit + 1) {
+            for second in 0...6 {
+                store.record(snapshot: makeSnapshot(at: time(i * 20 + second), cpuTotal: 0.91), interval: 1)
+            }
+            if i <= LoadEventJournal.limit { store.interruptEvent() }
+        }
+        store.flush()
+        let reopened = try HistoryStore(directory: folder)
+        let events = reopened.events(in: range)
+        #expect(events.count == LoadEventJournal.limit)
+        #expect(events.first?.status == .interrupted)
+        #expect(events.first?.end == time((LoadEventJournal.limit + 1) * 20 + 6))
+        reopened.pruneForTesting(now: time(31 * 86400))
+        reopened.flush()
+        #expect(reopened.events(in: range).isEmpty)
+        #expect(LoadEventJournal.files(in: URL(fileURLWithPath: reopened.storagePath)).isEmpty)
     }
 }

@@ -6,6 +6,11 @@ import SwiftUI
 @MainActor
 @Observable
 final class PanelPresentation {
+    enum Page { case monitor, shelf, clipboard, fans }
+    var page: Page = .monitor { didSet { onPage?(page) } }
+    var receiving = false
+    var workspace: Workspace?
+    var onPage: ((Page) -> Void)?
     var isExpanded: Bool = false
     /// 视图树是否挂载。收起时**要等形变退回刘海之后**才卸载，
     /// 这样收起方向也能看到"水滴收回去"而不是直接消失（收起后立刻卸载，回到低常驻内存）。
@@ -17,6 +22,26 @@ final class PanelPresentation {
 
     init(layout: PanelLayout) {
         self.layout = layout
+    }
+}
+
+/// 只在同一小块区域停住才算悬浮。相对起点判断，慢慢横穿也不能累计停留时间。
+struct HoverDwell {
+    private var anchor: CGPoint?
+    private var since: TimeInterval = 0
+
+    mutating func update(at point: CGPoint?, now: TimeInterval) -> Bool {
+        guard let point else {
+            anchor = nil
+            return false
+        }
+        guard let anchor, hypot(point.x - anchor.x, point.y - anchor.y) <= 6 else {
+            self.anchor = point
+            since = now
+            return false
+        }
+        // 100 ms 轮询下约三拍，留少量调度抖动余量。
+        return now - since >= 0.28
     }
 }
 
@@ -45,8 +70,12 @@ final class NotchPanelController {
     private var leftMetric: IndicatorMetric = .none
     private var rightMetric: IndicatorMetric = .none
 
+    private let dropHint = DropHint()
+    private var dragCount: Int?
+    private var mouseWasDown = false
+    private var beforeDrag: PanelPresentation.Page?
     private var pollTimer: Timer?
-    private var pendingExpand: DispatchWorkItem?
+    private var dwell = HoverDwell()
     private var pendingCollapse: DispatchWorkItem?
     private var clickMonitor: Any?
     /// 关闭后不再响应真实鼠标位置（`--selftest` 用，保证测试可复现，不受物理鼠标位置影响）
@@ -56,14 +85,13 @@ final class NotchPanelController {
 
     // 时序参数
     private let pollInterval: TimeInterval = 0.1
-    private let expandDelay: TimeInterval = 0.10
     private let collapseDelay: TimeInterval = 0.35
     /// 展开形变：弹簧（略微回弹 = "水滴"落定感）
     private let expandAnimation: TimeInterval = 0.46
     /// 收起：稍微干脆一点
     private let collapseAnimation: TimeInterval = 0.22
 
-    init(layout: PanelLayout, service: MonitorService) {
+    init(layout: PanelLayout, service: MonitorService, workspace: Workspace? = nil) {
         self.layout = layout
         self.presentation = PanelPresentation(layout: layout)
         self.panel = NotchPanel(frame: layout.collapsedFrame)
@@ -84,6 +112,24 @@ final class NotchPanelController {
 
         panel.contentView = container
 
+        presentation.workspace = workspace
+        refreshShelfBadge()
+        presentation.onPage = { [weak self] page in
+            self?.panel.allowsTyping = page == .clipboard
+            if page != .clipboard { self?.panel.makeFirstResponder(nil) }
+        }
+        if workspace != nil {
+            dragCount = NSPasteboard(name: .drag).changeCount
+            container.registerForDraggedTypes([.fileURL])
+            container.onEnter = { [weak self] in self?.receiveDrag() ?? false }
+            container.onExit = { [weak self] in self?.endApproach() }
+            container.onFiles = { [weak self] urls in
+                guard let self, let workspace = self.presentation.workspace else { return false }
+                let accepted = workspace.stage(urls)
+                self.endApproach(dropped: accepted)
+                return accepted
+            }
+        }
         installClickMonitor()
     }
 
@@ -96,6 +142,10 @@ final class NotchPanelController {
     }
 
     func stop() {
+        dropHint.hide()
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
+        dwell = HoverDwell()
+        cancelPendingCollapse()
         pollTimer?.invalidate()
         pollTimer = nil
         panel.orderOut(nil)
@@ -113,14 +163,68 @@ final class NotchPanelController {
 
     // MARK: - 状态机
 
+    func show(_ page: PanelPresentation.Page) {
+        presentation.isPinned = true
+        if state == .expanded { presentation.page = page }
+        else { apply(state: .expanded, animated: true, requestedPage: page) }
+    }
+
+    @discardableResult private func receiveDrag() -> Bool {
+        guard let workspace = presentation.workspace, workspace.shelfEnabled, workspace.available, !workspace.exporting else { return false }
+        dropHint.hide()
+        cancelPendingCollapse()
+        if !presentation.receiving { beforeDrag = presentation.page }
+        presentation.receiving = true
+        presentation.page = .shelf
+        if state == .collapsed { apply(state: .expanded, animated: true) }
+        return true
+    }
+
+    private func endApproach(dropped: Bool = false) {
+        dropHint.hide()
+        guard presentation.receiving else { return }
+        presentation.receiving = false
+        refreshShelfBadge()
+        presentation.page = dropped ? .shelf : (beforeDrag ?? .monitor)
+        beforeDrag = nil
+    }
+
+    private func pollDrag(_ mouse: CGPoint) -> Bool {
+        guard let workspace = presentation.workspace else { return false }
+        if workspace.exporting { cancelPendingCollapse(); return true }
+        guard workspace.shelfEnabled else { endApproach(); return false }
+        guard NSEvent.pressedMouseButtons & 1 != 0 else {
+            if mouseWasDown {
+                dragCount = NSPasteboard(name: .drag).changeCount
+                mouseWasDown = false
+                endApproach()
+            }
+            return false
+        }
+        mouseWasDown = true
+        dwell = HoverDwell()
+        if presentation.receiving && layout.keepsExpanded(point: mouse) { return true }
+        if presentation.receiving { endApproach() }
+        let phase = FileApproach.phase(at: mouse, layout: layout)
+        guard phase != .far else { dropHint.hide(); return false }
+        let board = NSPasteboard(name: .drag)
+        guard board.changeCount != dragCount, board.types?.contains(.fileURL) == true else { return false }
+        if phase == .receive { return receiveDrag() }
+        if state == .collapsed { dropHint.show(layout) }
+        return false
+    }
+
     private func poll() {
         guard hoverEnabled else { return }
         let mouse = NSEvent.mouseLocation
+        if pollDrag(mouse) { return }
         if state == .collapsed {
-            if layout.shouldExpand(point: mouse) {
-                scheduleExpand()
-            } else {
-                cancelPendingExpand()
+            let badge = indicatorView.stagedCount > 0 && !layout.usesSlot && !layout.rightEarActive
+                && abs(mouse.x - layout.geometry.notchRect.maxX - 13) <= 8
+                && abs(mouse.y - layout.geometry.notchRect.midY) <= 7
+            let eligible = (layout.shouldExpand(point: mouse) || badge) && NSEvent.pressedMouseButtons == 0
+            if dwell.update(at: eligible ? mouse : nil, now: ProcessInfo.processInfo.systemUptime) {
+                apply(state: .expanded, animated: true)
             }
         } else {
             if presentation.isPinned || layout.keepsExpanded(point: mouse) {
@@ -129,26 +233,6 @@ final class NotchPanelController {
                 scheduleCollapse()
             }
         }
-    }
-
-    private func scheduleExpand() {
-        guard pendingExpand == nil, state == .collapsed else { return }
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.pendingExpand = nil
-                // 延迟期间鼠标可能已经离开；只有仍在热区内才展开
-                guard self.layout.shouldExpand(point: NSEvent.mouseLocation) else { return }
-                self.apply(state: .expanded, animated: true)
-            }
-        }
-        pendingExpand = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + expandDelay, execute: work)
-    }
-
-    private func cancelPendingExpand() {
-        pendingExpand?.cancel()
-        pendingExpand = nil
     }
 
     private func scheduleCollapse() {
@@ -174,10 +258,10 @@ final class NotchPanelController {
     /// 唯一改状态的地方。窗口尺寸变化与内容动画的顺序在这里保证：
     /// - 展开：先把窗口撑大（此时内容还是透明的），再动画把内容淡入；
     /// - 收起：先动画淡出，动画结束后再把窗口缩回去（否则内容会被瞬间裁掉，出现闪断）。
-    private func apply(state newState: State, animated: Bool) {
+    private func apply(state newState: State, animated: Bool, requestedPage: PanelPresentation.Page? = nil) {
         transitionGeneration += 1
         let generation = transitionGeneration
-        cancelPendingExpand()
+        dwell = HoverDwell()
         cancelPendingCollapse()
         guard newState != state else { return }
         state = newState
@@ -186,6 +270,10 @@ final class NotchPanelController {
 
         switch newState {
         case .expanded:
+            // 每次真正展开时看实时引用，不依赖可能延迟一拍的角标。明确入口与拖放优先。
+            let hasFiles = presentation.workspace.map { $0.shelfEnabled && !$0.files.isEmpty } ?? false
+            presentation.page = requestedPage ?? (presentation.receiving || hasFiles ? .shelf : .monitor)
+            panel.allowsTyping = presentation.page == .clipboard
             panel.setFrame(layout.expandedFrame, display: true)
             container.frame = CGRect(origin: .zero, size: layout.expandedFrame.size)
             hosting.frame = container.bounds
@@ -216,6 +304,10 @@ final class NotchPanelController {
             indicatorView.setEarProgress(0, animated: animated, duration: 0.34)
 
         case .collapsed:
+            refreshShelfBadge()
+            endApproach()
+            panel.allowsTyping = false
+            panel.makeFirstResponder(nil)
             // 黑耳同步长回来
             indicatorView.setEarProgress(1, animated: animated, duration: 0.30)
             if animated {
@@ -231,12 +323,14 @@ final class NotchPanelController {
                         self.hosting.frame = self.container.bounds
                         self.indicatorView.frame = self.container.bounds
                         self.presentation.isContentMounted = false
+                        self.presentation.page = .monitor
                     }
                 }
             } else {
                 presentation.islandProgress = 0
                 presentation.isExpanded = false
                 presentation.isContentMounted = false
+                presentation.page = .monitor
                 panel.setFrame(layout.collapsedFrame, display: true)
                 container.frame = CGRect(origin: .zero, size: layout.collapsedFrame.size)
                 hosting.frame = container.bounds
@@ -251,6 +345,10 @@ final class NotchPanelController {
     private func installClickMonitor() {
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
             guard let self, event.window === self.panel else { return event }
+            if self.state == .expanded, self.presentation.workspace != nil {
+                let top = self.panel.frame.height - event.locationInWindow.y
+                if top >= self.layout.bandHeight && (self.presentation.page != .monitor || top < self.layout.bandHeight + Theme.toolsHeight * self.layout.contentScale) { return event }
+            }
             self.handleClick()
             return nil // 自己消化掉，不再往下传
         }
@@ -277,7 +375,7 @@ final class NotchPanelController {
         } else {
             pollTimer?.invalidate()
             pollTimer = nil
-            cancelPendingExpand()
+            dwell = HoverDwell()
             cancelPendingCollapse()
         }
     }
@@ -298,6 +396,7 @@ final class NotchPanelController {
 
     /// 应用新布局（设置界面改动、屏幕变化都走这里）：重算窗口 frame + 重配指示条。
     func applyLayout(_ newLayout: PanelLayout) {
+        dwell = HoverDwell()
         layout = newLayout
         presentation.layout = newLayout
         indicatorView.configure(layout: newLayout, leftMetric: leftMetric, rightMetric: rightMetric)
@@ -326,7 +425,13 @@ final class NotchPanelController {
     }
 
     /// 每拍把数据推给指示条（纯 AppKit 重绘，1 Hz）
+    private func refreshShelfBadge() {
+        guard let workspace = presentation.workspace else { return }
+        indicatorView.stagedCount = workspace.shelfEnabled ? workspace.files.count : 0
+    }
+
     func updateIndicator(_ snapshot: SystemSnapshot?) {
+        refreshShelfBadge()
         indicatorView.update(snapshot: snapshot)
     }
 
@@ -356,11 +461,12 @@ final class NotchPanelController {
 
     /// 把面板内容离屏渲染成位图。用于 `--selftest` 做真实绘制验证
     /// （不需要屏幕录制权限，因为是进程内把视图层级画进位图）。
-    func renderContentBitmap() -> NSBitmapImageRep? {
-        let bounds = container.bounds
+    func renderContentBitmap(indicatorOnly: Bool = false) -> NSBitmapImageRep? {
+        let view: NSView = indicatorOnly ? indicatorView : container
+        let bounds = view.bounds
         guard bounds.width > 1, bounds.height > 1,
-              let rep = container.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        container.cacheDisplay(in: bounds, to: rep)
+              let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+        view.cacheDisplay(in: bounds, to: rep)
         return rep
     }
 }

@@ -4,6 +4,7 @@ import LiteStatsCore
 /// 应用装配。注意：本 App 无主窗口、无 Dock 图标（`.accessory` + `LSUIElement`）。
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var workspace: Workspace?
     private var prefs: Preferences?
     private var service: MonitorService?
     /// 每块被选中的屏幕一个面板（多屏可"全部显示"）
@@ -25,9 +26,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static func standardLayout(geometry: ScreenGeometry,
                                preferences: Preferences? = nil) -> PanelLayout {
         var layout = PanelLayout(geometry: geometry)
-        layout.panelWidth = Theme.panelWidth
-        layout.bodyHeight = Theme.bodyHeight
-        layout.cornerRadius = Theme.cornerRadius
+        let baseHeight = Theme.bodyHeight + Theme.toolsHeight
+        let availableWidth = 2 * min(geometry.anchorX - geometry.screenFrame.minX, geometry.screenFrame.maxX - geometry.anchorX)
+        let availableHeight = geometry.screenTop - geometry.menuBarHeight - geometry.visibleFrame.minY
+        let scale = min(CGFloat(preferences?.panelScale ?? 1), max(1, availableWidth) / Theme.panelWidth,
+                        max(1, availableHeight) / baseHeight)
+        layout.contentScale = scale
+        layout.panelWidth = Theme.panelWidth * scale
+        layout.bodyHeight = ceil(baseHeight * scale)
+        layout.cornerRadius = Theme.cornerRadius * scale
         if let preferences {
             layout.earWidth = CGFloat(preferences.earWidth)
             layout.leftEarActive = preferences.leftIndicator.needsEar
@@ -48,6 +55,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let prefs = Preferences()
         self.prefs = prefs
+        workspace = Workspace()
+        workspace?.watchScreenshots(in: ScreenshotMonitor.saveDirectory)
+        workspace?.onFanRestoreFailure = { [weak self] in
+            guard let self else { return }
+            let panel = panels.values.first { $0.presentation.isExpanded } ?? panels.values.first
+            panel?.show(.fans)
+        }
 
         let service = MonitorService()
         applySamplingIntervals(prefs: prefs, service: service)
@@ -56,13 +70,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildPanels()
 
         // 常驻指示条走回调（纯 AppKit 绘制），不经过 SwiftUI 的 @Observable 刷新
-        service.onSnapshot = { [weak self] snapshot in
+        service.onSnapshot = { [weak self] snapshot, elapsed in
             guard let self else { return }
             for panel in self.panels.values { panel.updateIndicator(snapshot) }
-            self.historyRecorder?.record(snapshot: snapshot, interval: service.interval)
+            if elapsed > 0 {
+                self.historyRecorder?.record(snapshot: snapshot, interval: elapsed)
+                self.service?.setEventCapture(self.historyStore?.wantsFastSamples == true)
+                self.historyWindow?.eventUpdates.sample(active: self.historyStore?.hasActiveEvent == true,
+                                                        now: snapshot.timestamp)
+            }
+        }
+        service.onSuspend = { [weak self] in
+            self?.workspace?.stopFanControl()
+            self?.historyStore?.interruptEvent()
+            self?.historyWindow?.eventUpdates.sample(active: false, now: Date())
         }
         // 设置界面里改任何一项都即时生效
         prefs.onChange = { [weak self] in self?.applyPreferences() }
+        prefs.onScaleChange = { [weak self] in self?.rebuildPanels() }
         // 屏幕增删/换位置：重建全部面板
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -76,11 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ⚠️ 这行曾在多屏重构时被误删，导致"历史统计不可用"——e2e 现在会断言 trace 里有 history 行
         startHistory()
 
-        if prefs.showMenuBarItem {
-            statusItem = StatusItemController(service: service, prefs: prefs,
-                                              onOpenSettings: { [weak self] in self?.showSettings() },
-                                              onOpenHistory: { [weak self] in self?.showHistory() })
-        }
+        updateStatusItemVisibility()
 
         NSLog("LiteStats 已启动：面板数=%d 显示模式=%@ 缺口=%@（%@）指示条(左=%@ 右=%@)",
               panels.count, prefs.displayMode.rawValue,
@@ -149,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 existing.applyLayout(layout)
                 existing.applyIndicators(left: prefs.leftIndicator, right: prefs.rightIndicator)
             } else {
-                let panel = NotchPanelController(layout: layout, service: service)
+                let panel = NotchPanelController(layout: layout, service: service, workspace: workspace)
                 let displayID = geometry.displayID
                 panel.onStateChanged = { [weak self] state in
                     MainActor.assumeIsolated { self?.panelStateChanged(displayID: displayID, state: state) }
@@ -215,10 +236,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusItemVisibility() {
-        guard let prefs, let service else { return }
+        guard let prefs else { return }
         if prefs.showMenuBarItem, statusItem == nil {
-            statusItem = StatusItemController(service: service, prefs: prefs,
-                                              onOpenSettings: { [weak self] in self?.showSettings() },
+            statusItem = StatusItemController(onOpenSettings: { [weak self] in self?.showSettings() },
                                               onOpenHistory: { [weak self] in self?.showHistory() })
         } else if !prefs.showMenuBarItem {
             statusItem?.remove()
@@ -227,12 +247,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showSettings() {
+        workspace?.watchScreenshots(in: ScreenshotMonitor.saveDirectory)
         guard let prefs, let service else { return }
         if let existing = settingsWindow {
             existing.present()
             return
         }
-        let controller = SettingsWindowController(preferences: prefs, service: service,
+        let controller = SettingsWindowController(preferences: prefs, service: service, workspace: workspace,
                                                   onOpenHistory: { [weak self] in self?.showHistory() })
         controller.onClose = { [weak self] in
             // 关闭即释放 SwiftUI 图，回到低常驻内存
@@ -297,6 +318,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        workspace?.stopFanControl()
+        workspace?.stopTimer()
+        workspace?.watchScreenshots(in: nil)
         historyRecorder?.stop()
         service?.stop()
         for panel in panels.values { panel.stop() }

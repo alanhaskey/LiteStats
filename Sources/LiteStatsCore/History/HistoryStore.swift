@@ -3,13 +3,13 @@
 // 设计要点（为什么这么写）：
 //
 // 1. **内存是查询的唯一真相，磁盘只是持久化日志。**
-//    历史数据总量很小（分钟级 7 天 ≈ 1 万条、小时级 180 天 ≈ 4 千条），
+//    历史数据总量很小（系统小时级 180 天 ≈ 4 千条），
 //    全部放内存后 `summary()` 不需要碰磁盘，几十微秒就能算完；
 //    而 `record()` 是主线程每秒调用的热路径，只做内存累加 + 把"封口"的记录丢进
 //    后台串行队列，实测 < 10 µs。
 //
-// 2. **按 分钟 → 小时 → 天 三级滚动。**
-//    写一拍时同时累加到当前分钟、当前小时、当前天三个累加器里（不是封口时再折算），
+// 2. **按小时和天两级滚动。**
+//    写一拍时同时累加到当前小时、当前天两个累加器里（不是封口时再折算），
 //    这样"封口"只是把累加器序列化成一条记录，没有顺序依赖，也不会漏数据。
 //
 // 3. **只追加 + 断电安全。**
@@ -27,13 +27,11 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: - 保留策略
 
-    /// 分钟级明细保留 7 天。
-    /// 分钟明细已停写（界面从不读取，纯浪费）：保留 0 天
     /// 小时级汇总保留 180 天。
     public static let hourRetentionDays = 180
-    /// 按应用的小时明细保留 7 天（和分钟级同一档：够回答"今天哪个时段是谁在跑"）。
+    /// 按应用的小时明细保留 7 天，按整天清理。
     public static let appHourRetentionDays = 7
-    /// 按应用的天级汇总保留 180 天（够回答"这个月谁用了多少流量"）。
+    /// 按应用的天级汇总保留 40 天，覆盖本月。
     public static let appDayRetentionDays = 40
     /// 天级汇总永久保留（一年 365 行 × 64 字节 ≈ 23 KB，没必要清）。
 
@@ -45,8 +43,7 @@ public final class HistoryStore: @unchecked Sendable {
     /// （例如程序休眠 8 小时后的补偿调用，按 1 小时封顶，宁可少算也不要污染平均值）。
     private static let maxInterval: TimeInterval = 3600
 
-    /// 低于这个"影响"的应用条目不值得留档：既没有展示价值，又会在 180 天里累积成 MB 级文件。
-    /// 0.02 CPU 秒 ≈ 一个真在干活的后台进程一小时里最少的量级；128MB 常驻内存则值得单独留一行。
+    /// 累计 CPU、累计流量、内存峰值三者之一达到阈值才留档。
     private static let appKeepCPUSeconds = 0.1
     private static let appKeepMemoryBytes: UInt64 = 300 * 1024 * 1024
     /// 网络也必须有实际量级才算"有活动"：早期用"字节数 > 0"，
@@ -61,6 +58,7 @@ public final class HistoryStore: @unchecked Sendable {
     /// 所有磁盘写入都在这条串行队列上，保证追加 / 重写的顺序，并且永远不阻塞调用方。
     private let ioQueue = DispatchQueue(label: "com.litestats.history.io", qos: .utility)
 
+    private var journal: LoadEventJournal
     private var hourRecords: [BucketRecord] = []
     private var dayRecords: [BucketRecord] = []
     /// 小时桶：hourEpoch → 应用名 → 记录。用字典是为了"重复 start 合并"不需要线性查找。
@@ -85,7 +83,7 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: - 内部类型
 
-    /// 一拍的累加器。分钟 / 小时 / 天共用同一种结构，只是 start 粒度不同。
+    /// 一拍的累加器。小时和天共用同一种结构，只是 start 粒度不同。
     private struct LiveAccumulator {
         var start: Date
         var cpuSeconds: Double = 0
@@ -124,7 +122,6 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     private struct LiveApp {
-        var path: String?
         var cpuSeconds: Double = 0
         var networkIn: UInt64 = 0
         var networkOut: UInt64 = 0
@@ -135,6 +132,17 @@ public final class HistoryStore: @unchecked Sendable {
     private struct LiveAppBucket {
         var start: Date
         var apps: [String: LiveApp] = [:]
+
+        mutating func add(_ sample: AppUsageSample) {
+            let name = sample.name
+            var entry = apps[name] ?? LiveApp()
+            entry.cpuSeconds += sample.cpuSeconds.isFinite ? max(0, sample.cpuSeconds) : 0
+            entry.networkIn &+= sample.networkIn
+            entry.networkOut &+= sample.networkOut
+            entry.peakMemoryBytes = max(entry.peakMemoryBytes, sample.memoryBytes)
+            entry.sampleCount &+= 1
+            apps[name] = entry
+        }
     }
 
     private enum FileKind: String, Hashable {
@@ -206,6 +214,7 @@ public final class HistoryStore: @unchecked Sendable {
         self.directory = base.appendingPathComponent("History", isDirectory: true)
         self.calendar = Calendar.current
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+        self.journal = LoadEventJournal(directory: self.directory, queue: ioQueue)
         // 分钟明细已停写：把旧版本留下的 minutes.bin 直接删掉（界面不读它，留着纯占空间）
         try? FileManager.default.removeItem(at: FileKind.minutes.url(in: self.directory))
         try? FileManager.default.removeItem(at: FileKind.appNames.url(in: self.directory))
@@ -270,7 +279,7 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: - 记录（主线程热路径）
 
-    /// 记录一拍系统快照。内部按分钟聚合，只在"跨分钟 / 跨小时 / 跨天"时把封口的记录
+    /// 记录一拍系统快照。只在跨小时或跨天时把封口的记录
     /// 丢给后台队列落盘，正常情况下不碰磁盘。
     ///
     /// - Parameter interval: 距上一次 `record` 的秒数；用来把"占用率"换算成"CPU 秒数"和"增量字节"。
@@ -280,6 +289,7 @@ public final class HistoryStore: @unchecked Sendable {
 
         lock.lock()
 
+        if let event = journal.detector.record(snapshot, interval: dt) { journal.save(event) }
         let hourStart = bucketStart(timestamp, component: .hour)
         let dayStart = bucketStart(timestamp, component: .day)
 
@@ -319,16 +329,18 @@ public final class HistoryStore: @unchecked Sendable {
 
     /// 记录按应用的增量（由 `AppUsageCollector` 提供）。
     ///
-    /// - Parameter interval: 距上一次采样的秒数。应用样本本身就是增量，所以这里只用它做
-    ///   合法性校验（保留参数是为了契约稳定，将来若要按覆盖率折算会用到）。
+    /// - Parameter interval: 兼容原接口；应用样本本身就是增量，不再乘时间。
     public func record(appSamples: [AppUsageSample], interval: TimeInterval) {
-        guard !appSamples.isEmpty else { return }
-        _ = Self.sanitizedInterval(interval)
-        let now = Date()
+        record(appSamples: appSamples, at: Date())
+    }
 
+    /// 应用样本已经是增量，归桶只需要采集时间；允许探针和测试回放历史。
+    public func record(appSamples: [AppUsageSample], at now: Date, cpuSince: Date? = nil, networkSince: Date? = nil) {
+        guard !appSamples.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
 
+        journal.detector.recordApps(appSamples, at: now, cpuSince: cpuSince, networkSince: networkSince)
         let hourStart = bucketStart(now, component: .hour)
         let dayStart = bucketStart(now, component: .day)
 
@@ -338,26 +350,11 @@ public final class HistoryStore: @unchecked Sendable {
         if let current = liveAppDay, current.start != dayStart { sealAppDayLocked() }
         if liveAppDay == nil { liveAppDay = LiveAppBucket(start: dayStart) }
 
-        // 名字表一次采样只写一次（一批 100 个新名字只排 1 个磁盘任务，而不是 100 个）。
-        for sample in appSamples {
-            let name = sample.name
-            guard !name.isEmpty else { continue }
-            // ⚠️ 不再记录 name→path：界面只显示应用名，而每个进程的完整路径
-            // （/Applications/Xxx.app/Contents/MacOS/Xxx ≈ 45 字节）会无上限累积
-            // （实测 19 小时就 68KB，且只追加不清理）。app-names.bin 改为启动时删除。
-            var entry = liveAppHour?.apps[name] ?? LiveApp()
-            let cpuSeconds = sample.cpuSeconds.isFinite ? max(0, sample.cpuSeconds) : 0
-            entry.cpuSeconds += cpuSeconds
-            entry.networkIn &+= sample.networkIn
-            entry.networkOut &+= sample.networkOut
-            entry.peakMemoryBytes = max(entry.peakMemoryBytes, sample.memoryBytes)
-            entry.sampleCount &+= 1
-            if entry.path == nil { entry.path = sample.path }
-            liveAppHour?.apps[name] = entry
-            liveAppDay?.apps[name] = entry
+        // 两个桶独立累加。不能把当前小时的累计值覆盖到日桶，否则跨小时会丢数据。
+        for sample in appSamples where !sample.name.isEmpty {
+            liveAppHour?.add(sample)
+            liveAppDay?.add(sample)
         }
-        // name→path 旁表已停写（界面只用应用名，完整路径会无界累积），
-        // app-names.bin 在启动时删除。
     }
 
     // MARK: - 封口（锁内）
@@ -434,11 +431,18 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     private func mergeBucketLocked(_ record: BucketRecord, into storage: inout [BucketRecord]) {
-        if var last = storage.last, last.start == record.start {
-            last.merge(record)
-            storage[storage.count - 1] = last
-        } else {
+        // 查询与清理都以首条记录为最早时间。时钟回拨或补录时也要维持有序，
+        // 否则首条之前的小时会与日汇总重复计入。正常的顺序追加仍为 O(1)。
+        guard let last = storage.last, record.start <= last.start else {
             storage.append(record)
+            return
+        }
+        let index = record.start == last.start ? storage.count - 1
+            : storage.firstIndex { $0.start >= record.start } ?? storage.count
+        if index < storage.count, storage[index].start == record.start {
+            storage[index].merge(record)
+        } else {
+            storage.insert(record, at: index)
         }
     }
 
@@ -460,6 +464,7 @@ public final class HistoryStore: @unchecked Sendable {
     /// 清理过期数据；需要整体重写文件时把 rewrite 操作排进后台队列。
     @discardableResult
     private func pruneLocked(now: Date, schedule: Bool) -> Set<FileKind> {
+        journal.prune(now: now)
         let nowEpoch = now.timeIntervalSince1970
         var dirty: Set<FileKind> = []
 
@@ -468,7 +473,8 @@ public final class HistoryStore: @unchecked Sendable {
             hourRecords.removeAll { Double($0.start) < hourCutoff }
             dirty.insert(.hours)
         }
-        let appHourCutoff = nowEpoch - Self.appHourRetention
+        // 整天切换到日汇总，避免中午启动时恰好只剩边界那天的后半天。
+        let appHourCutoff = calendar.startOfDay(for: now.addingTimeInterval(-Self.appHourRetention)).timeIntervalSince1970
         let staleAppHours = appHourRecords.keys.filter { Double($0) < appHourCutoff }
         if !staleAppHours.isEmpty {
             for key in staleAppHours { appHourRecords.removeValue(forKey: key) }
@@ -486,6 +492,21 @@ public final class HistoryStore: @unchecked Sendable {
             for kind in dirty { scheduleLocked(kind, .rewriteAll) }
         }
         return dirty
+    }
+
+    public var hasActiveEvent: Bool { lock.withLock { journal.detector.active != nil } }
+    public var wantsFastSamples: Bool { lock.withLock { journal.detector.wantsFastSamples } }
+    public var wantsNetworkSample: Bool { lock.withLock { journal.detector.wantsNetwork } }
+
+    public func events(in interval: DateInterval) -> [LoadEvent] {
+        lock.withLock { journal.events(in: interval) }
+    }
+
+    /// 休眠/退出时终止现场；普通 flush 只做检查点，不拆分正在运行的任务。
+    public func interruptEvent() {
+        lock.withLock {
+            if let event = journal.detector.interrupt() { journal.save(event) }
+        }
     }
 
     // MARK: - 查询
@@ -561,6 +582,7 @@ public final class HistoryStore: @unchecked Sendable {
         // 而分钟明细已停写 —— 再折算就会把"只在 11:00:00 采过两拍"的那个小时按 50% 计，
         // 反而失真。代价是跨天窗口的开头最多差 1 小时（"今天"视图的窗口边界在整点，不受影响）。
         for record in hourRecords {
+            guard Double(record.start) < toEpoch, Double(record.start) + 3600 > fromEpoch else { continue }
             let start = hourStart(ofEpoch: Double(record.start))
             let end = start + hourDuration(ofEpoch: Double(record.start))
             let (overlaps, _) = Self.overlap(start: start, duration: end - start,
@@ -581,6 +603,7 @@ public final class HistoryStore: @unchecked Sendable {
         // 4) 天级：只取"小时明细完全覆盖不到"的那一段（180 天以前）。
         let hourCoverEnd = hourRecords.first.map { Double($0.start) }
         for record in dayRecords {
+            guard Double(record.start) < toEpoch, Double(record.start) + 2 * 86400 > fromEpoch else { continue }
             let start = dayStart(ofEpoch: Double(record.start))
             let end = start + dayDuration(ofEpoch: Double(record.start))
             if let hourCoverEnd, end > hourCoverEnd { continue }
@@ -594,10 +617,11 @@ public final class HistoryStore: @unchecked Sendable {
                        sampleCount: Int(record.sampleCount), weight: weight)
         }
 
-        // 5) 按应用：小时明细（7 天）+ 天明细（180 天），同一段时间不重复计。
+        // 5) 按应用：小时明细（7 天）+ 天明细（40 天），禁止用每日数据推算某个小时。
         var appTotals: [String: (cpu: Double, netIn: UInt64, netOut: UInt64,
                                  peakMemory: UInt64, samples: Int)] = [:]
-        let appHourCoverEnd = appHourRecords.keys.min().map { Double($0) }
+        let firstAppHour = min(appHourRecords.keys.min().map { Double($0) } ?? .infinity,
+                               liveAppHour?.start.timeIntervalSince1970 ?? .infinity)
 
         func accumulateApp(_ record: AppBucketRecord, weight: Double) {
             let name = record.name
@@ -612,6 +636,7 @@ public final class HistoryStore: @unchecked Sendable {
         }
 
         for (key, bucket) in appHourRecords {
+            guard Double(key) < toEpoch, Double(key) + 3600 > fromEpoch else { continue }
             let (overlaps, weight) = Self.overlap(start: hourStart(ofEpoch: Double(key)),
                                                   duration: hourDuration(ofEpoch: Double(key)),
                                                   from: fromEpoch, to: toEpoch)
@@ -619,13 +644,11 @@ public final class HistoryStore: @unchecked Sendable {
             for record in bucket.values { accumulateApp(record, weight: weight) }
         }
         for (key, bucket) in appDayRecords {
+            guard Double(key) >= fromEpoch, Double(key) < toEpoch else { continue }
             let start = dayStart(ofEpoch: Double(key))
             let end = start + dayDuration(ofEpoch: Double(key))
-            if let appHourCoverEnd, end > appHourCoverEnd { continue }
-            let (overlaps, weight) = Self.overlap(start: start, duration: end - start,
-                                                  from: fromEpoch, to: toEpoch)
-            guard overlaps else { continue }
-            for record in bucket.values { accumulateApp(record, weight: weight) }
+            guard end <= firstAppHour, start >= fromEpoch, end <= toEpoch else { continue }
+            for record in bucket.values { accumulateApp(record, weight: 1) }
         }
         // 未封口的当前小时同样要算进去，否则"今天"的 Top 应用要等到整点才出现。
         if let live = liveAppHour, liveOverlaps(live, fromEpoch: fromEpoch, toEpoch: toEpoch) {
@@ -659,7 +682,7 @@ public final class HistoryStore: @unchecked Sendable {
                          memoryBytesAverage: value.memoryBytesAverage,
                          networkIn: value.networkIn,
                          networkOut: value.networkOut,
-                         sampleCount: value.sampleCount)
+                         sampleCount: value.sampleCount, coveredSeconds: value.coveredSeconds)
         }.sorted { $0.hourStart < $1.hourStart }
 
         return UsageSummary(rangeStart: from, rangeEnd: to,
@@ -676,7 +699,8 @@ public final class HistoryStore: @unchecked Sendable {
         // 直接拿它当范围的话，"9:15 才开始采"的这一小时会被算成 9:00–9:01（错）。
         let first = (accumulator.firstSampleAt ?? accumulator.start).timeIntervalSince1970
         let last = (accumulator.lastSampleAt ?? accumulator.start).timeIntervalSince1970
-        let end = max(last + max(accumulator.coveredSeconds, 0), first)
+        let end = min(accumulator.start.timeIntervalSince1970 + 3600,
+                      max(last + max(accumulator.coveredSeconds, 0), first))
         return first < toEpoch && end > fromEpoch
     }
 
@@ -691,6 +715,7 @@ public final class HistoryStore: @unchecked Sendable {
     public func resetAll() throws {
         lock.lock()
         generation &+= 1
+        journal.clear()
         pendingOps.removeAll()
         hourRecords.removeAll()
         dayRecords.removeAll()
@@ -707,8 +732,8 @@ public final class HistoryStore: @unchecked Sendable {
         // 再删文件。这样不会有"删完又被追加回来"的竞态。
         var thrown: Error?
         ioQueue.sync {
-            for kind in FileKind.all {
-                let url = kind.url(in: directory)
+            let files = FileKind.all.map { $0.url(in: directory) } + LoadEventJournal.files(in: directory)
+            for url in files {
                 guard FileManager.default.fileExists(atPath: url.path) else { continue }
                 do { try FileManager.default.removeItem(at: url) } catch { thrown = error }
             }
@@ -721,6 +746,7 @@ public final class HistoryStore: @unchecked Sendable {
     /// （内存与加载都会合并同 start 的记录）。
     public func flush() {
         lock.lock()
+        if let active = journal.detector.active { journal.save(active) }
         sealHourLocked()
         sealDayLocked()
         sealAppHourLocked()

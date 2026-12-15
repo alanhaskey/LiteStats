@@ -2,24 +2,43 @@ import AppKit
 import LiteStatsCore
 import SwiftUI
 
+/// 复用主采样回调。没有打开历史窗口时不存在这个对象，也没有额外定时器。
+@MainActor @Observable
+final class EventUpdates {
+    private(set) var revision = 0
+    private var lastUpdate: Date?
+
+    func sample(active: Bool, now: Date) {
+        if active {
+            if let lastUpdate, now.timeIntervalSince(lastUpdate) < 5 { return }
+            lastUpdate = now
+        } else {
+            guard lastUpdate != nil else { return }
+            lastUpdate = nil
+        }
+        revision &+= 1
+    }
+}
+
 /// 历史统计窗口。和设置窗口一样：只在打开时存在，关闭即释放 SwiftUI 图。
 @MainActor
 final class HistoryWindowController: NSWindowController, NSWindowDelegate {
     var onClose: (() -> Void)?
+    let eventUpdates = EventUpdates()
 
-    init(store: HistoryStore, initialSelection: HistorySelection = .today) {
+    init(store: HistoryStore, initialSelection: HistorySelection = .today, showEvents: Bool = false) {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 748),
+            contentRect: NSRect(origin: .zero, size: HistoryView.size),
             styleMask: [.titled, .closable, .miniaturizable],   // 固定尺寸，不允许拖拽调整
             backing: .buffered,
             defer: false)
-        window.title = "LiteStats 历史统计"
+        window.title = "LiteStats · " + L("history.title")
         window.isReleasedWhenClosed = false
         window.center()
         super.init(window: window)
 
         window.delegate = self
-        let host = NSHostingView(rootView: HistoryView(store: store, initialSelection: initialSelection))
+        let host = NSHostingView(rootView: HistoryView(store: store, eventUpdates: eventUpdates, initialSelection: initialSelection, showEvents: showEvents))
         host.sizingOptions = []
         host.frame = window.contentView?.bounds ?? .zero
         host.autoresizingMask = [.width, .height]

@@ -1,0 +1,450 @@
+import Foundation
+import Darwin
+import Testing
+import Security
+@testable import LiteStatsCore
+
+/// No AppleSMC connection is created by this suite.
+private final class FakeFans: FanDriver {
+    var modes = [0, 0]
+    var targets = [3500, 3700]
+    var measured = [3500, 3700]
+    var heat: Double? = 60
+    var pressure: ProcessInfo.ThermalState = .nominal
+    var failMode: Int?
+    var failWrite: Int?
+    var refuseRecovery: Int?
+    var ignoreRPM = false
+    var stalled = false
+    var mutations = 0
+    var limitsChanged = false
+    var fullReads = 0
+    func bothStoppedInAutomaticMode() throws -> Bool { measured == [0, 0] && modes == [0, 0] }
+    func read() throws -> FanSample {
+        fullReads += 1
+        let fans = (0...1).map { i in
+            FanReading(index: i, rpm: Double(measured[i]), minRPM: limitsChanged ? 2400 : 2317,
+                       maxRPM: 7826, targetRPM: Double(targets[i]))
+        }
+        return FanSample(fans: fans, modes: modes, hottest: heat, pressure: pressure)
+    }
+    func mode(_ index: Int) throws -> Int { modes[index] }
+    func setManual(_ manual: Bool, index: Int) throws {
+        mutations += 1
+        if !manual, refuseRecovery == index { throw FanFailure.write }
+        modes[index] = manual ? 1 : 0
+        if manual, failMode == index { throw FanFailure.write }
+    }
+    func setRPM(_ rpm: Int, index: Int) throws {
+        mutations += 1
+        if failWrite == index { throw FanFailure.write }
+        if ignoreRPM { return }
+        targets[index] = rpm
+        if !stalled { measured[index] = rpm }
+    }
+}
+
+@Suite("风扇控制（模拟硬件）")
+struct FanControlTests {
+    private func make(_ fans: FakeFans, mode: FanPlan.Mode = .fixed, rpm: Double = 3200) -> FanGovernor {
+        var plan = FanPlan()
+        plan.mode = mode; plan.fixedRPM = rpm
+        return FanGovernor(plan: plan, driver: fans)
+    }
+
+    @Test func noTakeoverForInvalidOperation() throws {
+        let hw = FakeFans()
+        #expect(throws: FanFailure.invalid) { try make(hw, rpm: 1200).step() }
+        #expect(throws: FanFailure.invalid) { try make(hw, rpm: 9300).step() }
+        #expect(throws: FanFailure.invalid) { try make(hw, mode: .automatic).step() }
+        hw.modes[1] = 1
+        #expect(throws: FanFailure.occupied) { try make(hw).step() }
+        #expect(hw.mutations == 0 && hw.modes == [0, 1])
+        #expect(!FanRequest(plan: FanPlan(), seconds: 86400).valid)
+    }
+
+    @Test func boostIsNotCompounded() throws {
+        let hw = FakeFans()
+        let control = make(hw, mode: .boost)
+        try control.step()
+        let first = hw.targets
+        #expect(first == [4375, 4625])
+        for _ in 0..<12 { try control.step() }
+        #expect(hw.targets == first && hw.mutations == 4)
+        try control.restore()
+        #expect(hw.modes == [0, 0] && !control.manual)
+    }
+
+    @Test func boostWaitsForEachSystemFanAndCapsAtMaximum() throws {
+        let hw = FakeFans()
+        hw.targets = [2317, 0]; hw.measured = [0, 2300]
+        let control = make(hw, mode: .boost)
+        try control.step()
+        #expect(!control.manual && hw.mutations == 0)
+        hw.targets[1] = 7000
+        try control.step()
+        #expect(hw.modes == [0, 1] && hw.targets == [2317, 7826] && hw.mutations == 2)
+        hw.targets[0] = 3200; hw.measured[0] = 3100
+        try control.step()
+        #expect(hw.modes == [1, 1] && hw.targets == [4000, 7826] && hw.mutations == 4)
+        try control.restore()
+        #expect(hw.modes == [0, 0])
+    }
+
+    @Test func idleBoostSkipsThermalSweepButRechecksBeforeFirstWrite() throws {
+        let hw = FakeFans()
+        hw.measured = [0, 0]
+        let control = make(hw, mode: .boost)
+        for _ in 0..<10 { try control.step() }
+        #expect(hw.fullReads == 0 && hw.mutations == 0)
+        hw.heat = 95; hw.measured[0] = 2500
+        #expect(throws: FanFailure.overheat) { try control.step() }
+        #expect(hw.fullReads == 1 && hw.mutations == 0)
+    }
+
+    @Test func boostDoesNotTouchAnotherControllersFan() throws {
+        let hw = FakeFans()
+        hw.measured[1] = 0
+        let control = make(hw, mode: .boost)
+        try control.step()
+        hw.modes[1] = 1
+        #expect(throws: FanFailure.occupied) { try control.step() }
+        #expect(hw.modes == [0, 1] && hw.mutations == 3)
+    }
+
+    @Test func delayedTakeoverFailureReleasesFirstFan() throws {
+        let hw = FakeFans()
+        hw.measured[1] = 0
+        let control = make(hw, mode: .boost)
+        try control.step()
+        #expect(hw.modes == [1, 0])
+        hw.measured[1] = 2500; hw.failWrite = 1
+        #expect(throws: FanFailure.write) { try control.step() }
+        #expect(hw.modes == [0, 0] && !control.manual)
+    }
+
+    @Test func fixedUsesWholeHundredsAndCanStartStoppedFans() throws {
+        let hw = FakeFans()
+        hw.measured = [0, 0]; hw.targets = [0, 0]
+        let range = try #require(FanPlan.fixedRange(for: hw.read().fans))
+        #expect(range == 2400...7800)
+        #expect(FanPlan.snappedRPM(3694, in: range) == 3700)
+        #expect(FanPlan.snappedRPM(2317, in: range) == 2400)
+        #expect(FanPlan.snappedRPM(7826, in: range) == 7800)
+        #expect(throws: FanFailure.invalid) { try make(hw, rpm: 3694).step() }
+        let control = make(hw, rpm: 3700)
+        try control.step()
+        #expect(hw.targets == [3700, 3700])
+        try control.restore()
+    }
+
+    @Test func durationOptionsAndDefault() {
+        let start = ContinuousClock.now
+        let plan = FanPlan()
+        #expect(FanRequest(plan: plan).deadline(from: start) == nil)
+        for seconds in [300, 600, 1800] {
+            let request = FanRequest(plan: plan, seconds: seconds)
+            #expect(request.valid)
+            #expect(request.deadline(from: start) == start.advanced(by: .seconds(seconds)))
+        }
+        for invalid in [-1, 1, 60, 900, 1801, Int.max] {
+            #expect(!FanRequest(plan: plan, seconds: invalid).valid)
+        }
+    }
+
+    @Test func fixedLoweringExitsOnHeatOrSensorLoss() throws {
+        for failure in [FanFailure.overheat, .sensor] {
+            let hw = FakeFans()
+            let control = make(hw)
+            try control.step()
+            #expect(hw.targets == [3200, 3200] && control.manual)
+            hw.heat = failure == .sensor ? nil : 90
+            #expect(throws: failure) { try control.step() }
+            #expect(hw.modes == [0, 0])
+        }
+        let hw = FakeFans()
+        let control = make(hw)
+        try control.step()
+        hw.pressure = .serious
+        #expect(throws: FanFailure.overheat) { try control.step() }
+        #expect(hw.modes == [0, 0])
+    }
+
+    @Test func failureOnSecondFanRollsBackBoth() throws {
+        for failOnMode in [true, false] {
+            let hw = FakeFans()
+            if failOnMode { hw.failMode = 1 } else { hw.failWrite = 1 }
+            let control = make(hw)
+            #expect(throws: FanFailure.write) { try control.step() }
+            #expect(hw.modes == [0, 0] && !control.manual)
+        }
+    }
+
+    @Test func silentWriteOrMotorFailureTriggersRecovery() throws {
+        for stalled in [false, true] {
+            let hw = FakeFans()
+            hw.ignoreRPM = !stalled; hw.stalled = stalled
+            let control = make(hw, rpm: 6700)
+            let start = ContinuousClock.now
+            try control.step(at: start)
+            let limit = stalled ? 8 : 3
+            for second in 1..<limit { try control.step(at: start + .seconds(second)) }
+            #expect(throws: stalled ? FanFailure.stalled : .targetRejected) {
+                try control.step(at: start + .seconds(limit))
+            }
+            #expect(hw.modes == [0, 0])
+        }
+    }
+
+    @Test func slowRampCanPassEightSecondsInEitherDirection() throws {
+        for rising in [true, false] {
+            let hw = FakeFans()
+            hw.stalled = true
+            hw.measured = rising ? [0, 0] : [7800, 7800]
+            let control = make(hw, rpm: rising ? 6000 : 2400)
+            let start = ContinuousClock.now
+            try control.step(at: start)
+            for second in 1...12 {
+                let actual = rising ? second * 500 : 7800 - second * 450
+                hw.measured = [actual, actual]
+                try control.step(at: start + .seconds(second))
+            }
+            #expect(control.manual && hw.mutations == 4)
+            try control.restore()
+        }
+    }
+
+    @Test func noiseIsNotProgressAndSlowDriftHasAHardDeadline() throws {
+        for drifting in [false, true] {
+            let hw = FakeFans()
+            hw.stalled = true
+            hw.measured = [0, 0]
+            let control = make(hw, rpm: 6000)
+            let start = ContinuousClock.now
+            try control.step(at: start)
+            let limit = drifting ? 15 : 8
+            for second in 1..<limit {
+                let rpm = drifting ? second * 120 : second * 5
+                hw.measured = [rpm, rpm]
+                try control.step(at: start + .seconds(second))
+            }
+            #expect(throws: drifting ? FanFailure.rampTimeout : .stalled) {
+                try control.step(at: start + .seconds(limit))
+            }
+            #expect(hw.modes == [0, 0])
+        }
+    }
+
+    @Test func modeLossIsNotReportedAsSlowMotor() throws {
+        let hw = FakeFans()
+        let control = make(hw)
+        try control.step()
+        hw.modes[0] = 0
+        #expect(throws: FanFailure.modeLost) { try control.step() }
+        #expect(hw.modes == [0, 0])
+    }
+
+    @Test func hotAdjustmentUsesOriginalBaselineAndNoModeWrites() throws {
+        for mode in [FanPlan.Mode.boost, .fixed] {
+            let hw = FakeFans()
+            let control = make(hw, mode: mode)
+            try control.step()
+            var changed = FanPlan(); changed.mode = mode; changed.boost = 50; changed.fixedRPM = 6000
+            try control.step(replacing: changed)
+            try control.step()
+            #expect(hw.targets == (mode == .boost ? [5250, 5550] : [6000, 6000]))
+            #expect(hw.mutations == 6 && hw.modes == [1, 1])
+            try control.restore()
+        }
+    }
+
+    @Test func hotAdjustmentPreservesThermalProtectionAndRollback() throws {
+        for failWrite in [true, false] {
+            let hw = FakeFans()
+            let control = make(hw, rpm: 5000)
+            try control.step()
+            if failWrite { hw.failWrite = 1 } else { hw.heat = 81 }
+            var changed = FanPlan(); changed.mode = .fixed; changed.fixedRPM = 3100
+            #expect(throws: failWrite ? FanFailure.write : .overheat) { try control.step(replacing: changed) }
+            #expect(hw.modes == [0, 0])
+        }
+    }
+
+    @Test func recoveryIsIndependentAndRetriable() throws {
+        let hw = FakeFans()
+        let control = make(hw)
+        try control.step()
+        hw.refuseRecovery = 0
+        #expect(throws: FanFailure.restoration) { try control.restore() }
+        #expect(hw.modes == [1, 0] && control.manual)
+        hw.refuseRecovery = nil
+        try control.restore()
+        #expect(hw.modes == [0, 0] && !control.manual)
+        hw.modes = [1, 1]
+        try control.restore(all: true)
+        #expect(hw.modes == [0, 0])
+    }
+
+    @Test func anonymousChannelDetectsDisconnect() throws {
+        let (app, handle) = try FanChannel.pair()
+        let client = handle.fileDescriptor
+        #expect(FanChannel.send(FanChannel.pulse, to: app))
+        #expect(try FanChannel.read(client) == FanChannel.pulse)
+        close(app)
+        #expect(throws: FanFailure.invalid) { _ = try FanChannel.read(client) }
+        try handle.close()
+    }
+}
+
+@Suite("风扇授权会话（隔离通道）")
+struct FanLeaseTests {
+    private func run(_ send: (Int32) -> Void, mode: FanPlan.Mode = .fixed, stopped: Bool = false) throws -> (String, [Int], Int) {
+        var pair = [Int32](repeating: -1, count: 2)
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        let app = pair[0], helper = pair[1]
+        defer { close(helper) }
+        try #require(FanChannel.configure(helper))
+        var plan = FanPlan(); plan.mode = mode
+        let hw = FakeFans()
+        if stopped { hw.measured = [0, 0] }
+        if mode == .automatic { hw.modes = [1, 1] }
+        send(app)
+        defer { close(app) }
+        let outcome = try FanLease.run(request: FanRequest(plan: plan), driver: hw, fd: helper)
+        return (outcome, hw.modes, hw.mutations)
+    }
+
+    @Test func noValidHeartbeatNeverTakesControl() throws {
+        let (_, modes, writes) = try run { _ = FanChannel.send(255, to: $0) }
+        #expect(modes == [0, 0] && writes == 0)
+    }
+
+    @Test func lostHeartbeatReleasesBothFans() throws {
+        let (result, modes, writes) = try run { _ = FanChannel.send(FanChannel.pulse, to: $0) }
+        #expect(result == "stopped" && modes == [0, 0] && writes == 6)
+    }
+
+    @Test func disconnectAfterSuccessfulTakeover() throws {
+        let (outcome, modes, writes) = try run { fd in
+            DispatchQueue.global().async {
+                guard (try? FanChannel.read(fd)) == FanChannel.ready else { return }
+                _ = FanChannel.send(FanChannel.pulse, to: fd)
+                if (try? FanChannel.read(fd)) == FanChannel.manual { shutdown(fd, SHUT_RDWR) }
+            }
+        }
+        #expect(outcome == "stopped" && modes == [0, 0] && writes == 6)
+    }
+
+    @Test func waitingLeaseNeverForcesStartup() throws {
+        let (outcome, modes, writes) = try run({ fd in
+            DispatchQueue.global().async {
+                guard (try? FanChannel.read(fd)) == FanChannel.ready else { return }
+                _ = FanChannel.send(FanChannel.pulse, to: fd)
+                #expect((try? FanChannel.read(fd)) == FanChannel.waiting)
+                shutdown(fd, SHUT_RDWR)
+            }
+        }, mode: .boost, stopped: true)
+        #expect(outcome == "stopped" && modes == [0, 0] && writes == 0)
+    }
+
+    @Test func adjustmentUsesDedicatedReplyAndDoesNotRestartLease() throws {
+        var plan = FanPlan(); plan.mode = .fixed
+        let initial = FanRequest(plan: plan)
+        plan.fixedRPM = 6000
+        let byte = try #require(FanChannel.adjustment(from: initial, to: FanRequest(plan: plan)))
+        #expect(try FanChannel.adjustedPlan(byte, request: initial) == plan)
+        #expect(FanChannel.adjustment(from: initial, to: FanRequest(plan: plan, seconds: 300)) == nil)
+        #expect(throws: FanFailure.invalid) { try FanChannel.adjustedPlan(byte, request: FanRequest(plan: plan, seconds: 300)) }
+        #expect(throws: FanFailure.invalid) { try FanChannel.adjustedPlan(255, request: initial) }
+        plan.mode = .boost
+        #expect(FanChannel.adjustment(from: initial, to: FanRequest(plan: plan)) == nil)
+        let (_, initialModes, initialWrites) = try run { _ = FanChannel.send(byte, to: $0) }
+        #expect(initialModes == [0, 0] && initialWrites == 0)
+        let (outcome, modes, writes) = try run { fd in
+            DispatchQueue.global().async {
+                guard (try? FanChannel.read(fd)) == FanChannel.ready else { return }
+                _ = FanChannel.send(FanChannel.pulse, to: fd)
+                guard (try? FanChannel.read(fd)) == FanChannel.manual else { return }
+                _ = FanChannel.send(byte, to: fd)
+                #expect((try? FanChannel.read(fd)) == FanChannel.updatedManual)
+                shutdown(fd, SHUT_RDWR)
+            }
+        }
+        #expect(outcome == "stopped" && modes == [0, 0] && writes == 8)
+    }
+
+    @Test func explicitRestoreDoesNotSetTargets() throws {
+        let (outcome, modes, writes) = try run({ _ = FanChannel.send(FanChannel.pulse, to: $0) }, mode: .automatic)
+        #expect(outcome == "automatic" && modes == [0, 0] && writes == 2)
+    }
+}
+
+/// 用匿名 XPC 端点验证序列化、FD 传递、应答及长会话的互斥停止，全程无系统服务或硬件写入。
+private final class MockFanEndpoint: NSObject, NSXPCListenerDelegate, FanService, @unchecked Sendable {
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        connection.exportedInterface = NSXPCInterface(with: FanService.self)
+        connection.exportedObject = self
+        connection.resume()
+        return true
+    }
+
+    func start(_ data: Data, channel: FileHandle, reply: @escaping (String) -> Void) {
+        do {
+            let request = try JSONDecoder().decode(FanRequest.self, from: data)
+            let hw = FakeFans()
+            let result = try FanLease.run(request: request, driver: hw, fd: channel.fileDescriptor)
+            reply(hw.modes == [0, 0] && hw.mutations == 6 ? result : "unexpected")
+        } catch { reply("error") }
+    }
+}
+
+@Suite("风扇授权复用（本地 XPC）")
+struct FanXPCTests {
+    @Test func multipleSessionsOnOneService() throws {
+        var running: SecCode?
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        try #require(SecCodeCopySelf([], &running) == errSecSuccess)
+        let current = try #require(running)
+        try #require(SecCodeCopyStaticCode(current, [], &code) == errSecSuccess)
+        let executable = try #require(code)
+        try #require(SecCodeCopySigningInformation(executable, [], &info) == errSecSuccess)
+        let bytes = try #require((info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data)
+        let hash = bytes.map { String(format: "%02x", $0) }.joined()
+        let listener = NSXPCListener.anonymous()
+        listener.setConnectionCodeSigningRequirement("cdhash H\"\(hash)\"")
+        let endpoint = MockFanEndpoint()
+        listener.delegate = endpoint
+        listener.resume()
+        defer { listener.invalidate(); withExtendedLifetime(endpoint) {} }
+        for mode in [FanPlan.Mode.boost, .fixed] {
+            let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
+            connection.setCodeSigningRequirement("cdhash H\"\(hash)\"")
+            connection.remoteObjectInterface = NSXPCInterface(with: FanService.self)
+            connection.resume()
+            defer { connection.invalidate() }
+            let (fd, channel) = try FanChannel.pair()
+            defer { close(fd) }
+            let semaphore = DispatchSemaphore(value: 0)
+            let service = try #require(connection.remoteObjectProxyWithErrorHandler { _ in
+                Issue.record("XPC transport failed"); semaphore.signal()
+            } as? FanService)
+            var plan = FanPlan(); plan.mode = mode
+            let data = try JSONEncoder().encode(FanRequest(plan: plan))
+            service.start(data, channel: channel) { result in
+                #expect(result == "stopped")
+                semaphore.signal()
+            }
+            func receive() throws -> UInt8? {
+                var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&event, 1, 2500) > 0 else { return nil }
+                return try FanChannel.read(fd)
+            }
+            try #require(try receive() == FanChannel.ready)
+            #expect(FanChannel.send(FanChannel.pulse, to: fd))
+            #expect(try receive() == FanChannel.manual)
+            shutdown(fd, SHUT_RDWR)
+            #expect(semaphore.wait(timeout: .now() + 3) == .success)
+        }
+    }
+}

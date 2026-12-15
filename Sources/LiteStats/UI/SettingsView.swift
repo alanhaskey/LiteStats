@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import LiteStatsCore
 import SwiftUI
 
@@ -7,6 +8,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var preferences: Preferences
     let service: MonitorService
+    var workspace: Workspace? = nil
     /// 打开历史统计窗口（由 AppDelegate 提供）
     let onOpenHistory: () -> Void
 
@@ -28,6 +30,16 @@ struct SettingsView: View {
             indicatorSection
             displaySection
             languageSection
+            if let workspace {
+                Section(L("tools.title")) {
+                    Toggle(L("tools.shelf"), isOn: Binding(get: { workspace.shelfEnabled }, set: { workspace.shelfEnabled = $0 }))
+                    Toggle(L("tools.screenshots"), isOn: Binding(get: { workspace.screenshotsEnabled }, set: { workspace.screenshotsEnabled = $0 }))
+                        .disabled(!workspace.available || !workspace.shelfEnabled)
+                    Toggle(L("tools.clipboard"), isOn: Binding(get: { workspace.recording }, set: { workspace.setRecording($0) }))
+                        .disabled(!workspace.available)
+                    Text(L("tools.consent")).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             samplingSection
             historySection
             generalSection
@@ -92,6 +104,15 @@ struct SettingsView: View {
 
     private var displaySection: some View {
         Section(L("section.display")) {
+            HStack(spacing: 10) {
+                Text(L("settings.panelScale"))
+                Slider(value: $preferences.panelScale, in: Preferences.scaleRange, step: 0.05)
+                    .accessibilityLabel(L("settings.panelScale"))
+                Text("\(Int((preferences.panelScale * 100).rounded()))%")
+                    .monospacedDigit().frame(width: 46, alignment: .trailing)
+                Button { preferences.panelScale = 1 } label: { Image(systemName: "arrow.counterclockwise") }
+                    .help(L("settings.resetScale")).buttonStyle(.borderless)
+            }
             Picker(L("settings.showOn"), selection: $preferences.displayMode) {
                 ForEach(DisplayMode.allCases) { mode in
                     Text(mode.title).tag(mode)

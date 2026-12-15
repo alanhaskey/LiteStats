@@ -42,7 +42,7 @@ public struct MinuteSample: Sendable, Equatable {
 
 // MARK: - 小时级汇总
 
-/// 一小时的分桶。由分钟级明细滚动合成（分钟级只留 7 天，小时级留 180 天）。
+/// 一小时的分桶，可能只记录了其中一小段。
 public struct HourlyBucket: Sendable, Equatable, Identifiable {
     public let hourStart: Date
     public let cpuSeconds: Double
@@ -50,8 +50,9 @@ public struct HourlyBucket: Sendable, Equatable, Identifiable {
     public let memoryBytesAverage: Double
     public let networkIn: UInt64
     public let networkOut: UInt64
-    /// 该小时里实际记录到的采样拍数（由分钟明细合成时 = 参与合成的分钟数）
     public let sampleCount: Int
+    /// 已记录的时长。采样间隔可变，不能用采样次数代替；旧构造器没有这一信息。
+    public let coveredSeconds: TimeInterval?
 
     public var id: Date { hourStart }
 
@@ -65,6 +66,15 @@ public struct HourlyBucket: Sendable, Equatable, Identifiable {
     public init(hourStart: Date, cpuSeconds: Double, gpuPercentAverage: Double,
                 memoryBytesAverage: Double, networkIn: UInt64, networkOut: UInt64,
                 sampleCount: Int) {
+        self.init(hourStart: hourStart, cpuSeconds: cpuSeconds, gpuPercentAverage: gpuPercentAverage,
+                  memoryBytesAverage: memoryBytesAverage, networkIn: networkIn, networkOut: networkOut,
+                  sampleCount: sampleCount, coveredSeconds: nil)
+    }
+
+    public init(hourStart: Date, cpuSeconds: Double, gpuPercentAverage: Double,
+                memoryBytesAverage: Double, networkIn: UInt64, networkOut: UInt64,
+                sampleCount: Int, coveredSeconds: TimeInterval?) {
+        self.coveredSeconds = coveredSeconds
         self.hourStart = hourStart
         self.cpuSeconds = cpuSeconds
         self.gpuPercentAverage = gpuPercentAverage

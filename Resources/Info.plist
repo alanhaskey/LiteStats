@@ -34,6 +34,12 @@
 	<!-- 常驻后台 agent：不显示 Dock 图标、不进入 Cmd-Tab -->
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>用于自动暂存新截图和复制所选图片文件，不移动或删除原文件。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>用于自动暂存新截图和复制所选图片文件，不移动或删除原文件。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>用于自动暂存新截图和复制所选图片文件，不移动或删除原文件。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>

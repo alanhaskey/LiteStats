@@ -3,6 +3,7 @@ import SwiftUI
 /// 配色与尺寸常量。集中管理，方便以后做主题。
 enum Theme {
     // 面板
+    static let toolsHeight: CGFloat = 36
     static let panelWidth: CGFloat = 400
     /// 正文高度：与 `MetricsContent` 内各区块高度之和严格一致，避免裁切
     /// 58 + 1 + 36 + 1 + 56 + 1 + 14 + 1 + 13 + 7×6(间距) + 16×2(内边距) = 255

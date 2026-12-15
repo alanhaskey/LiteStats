@@ -126,7 +126,7 @@ final class ThermalHIDReader {
     /// 返回值包含**本次切片读到的 + 之前读到过的**全部原始读数（含垃圾值），
     /// 过滤交给 ThermalStats.assemble（这样过滤规则可单测）。
     /// 返回 nil 表示"完全没有可用数据"（调用方不会把它当 0）。
-    func read(tick: Int) -> [RawThermalReading]? {
+    func read(tick: Int, freshOnly: Bool = false) -> [RawThermalReading]? {
         if client == nil || entries.isEmpty {
             // 失败后至少隔 lookupRetryTicks 拍再重查。
             if lastLookupTick != Int.min, tick - lastLookupTick < lookupRetryTicks {
@@ -143,6 +143,7 @@ final class ThermalHIDReader {
         // 每次服务调用 ~0.9–1.2ms，所以 5ms 预算通常读 4–6 个，过冲不超过一次调用。
         // 注意：readBudgetNanos == .max（不限预算 / 诊断用全量读）时不能让 deadline
         // 溢出回绕，否则第一次循环就 break，只能读到一个服务。
+        if freshOnly { latest = Array(repeating: nil, count: entries.count) }
         let deadline = readBudgetNanos == .max
             ? UInt64.max
             : DispatchTime.now().uptimeNanoseconds &+ readBudgetNanos
@@ -268,5 +269,26 @@ final class ThermalHIDReader {
             }
         }
         return result
+    }
+}
+
+/// 手动控制不能沿用面板的分片缓存。每次完整刷新，取最热的芯片传感器。
+package final class FanThermometer {
+    private let reader = ThermalHIDReader(readBudgetMillis: .infinity)
+    private var tick = 0
+    private var required = Set<String>()
+    package init() {}
+    package func hottest() throws -> Double {
+        tick += 1
+        guard let readings = reader.read(tick: tick, freshOnly: true) else { throw FanFailure.sensor }
+        let chip = readings.filter { reading in
+            let group = ThermalClassifier.group(for: reading.name)
+            return (group == .cpu || group == .gpu) && ThermalClassifier.isValid(reading.celsius)
+        }
+        let names = Set(chip.map(\.name))
+        guard names.contains(where: { $0.hasPrefix("PMU tdie") }), required.isSubset(of: names),
+              let peak = chip.map(\.celsius).max() else { throw FanFailure.sensor }
+        required.formUnion(names)
+        return peak
     }
 }

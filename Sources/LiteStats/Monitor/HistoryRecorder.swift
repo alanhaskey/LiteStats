@@ -35,6 +35,7 @@ final class HistoryRecorder {
         timer?.cancel()
         timer = nil
         started = false
+        store.interruptEvent()
         store.flush()
     }
 
@@ -51,9 +52,9 @@ final class HistoryRecorder {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(500))
         t.setEventHandler { @Sendable in
-            let samples = collector.sample()
-            guard !samples.isEmpty else { return }
-            store.record(appSamples: samples, interval: interval)
+            let batch = collector.sampleForHistory(forceNetwork: store.wantsNetworkSample)
+            store.record(appSamples: batch.samples, at: batch.at, cpuSince: batch.cpuSince,
+                         networkSince: batch.networkSince)
         }
         t.resume()
         timer = t

@@ -44,6 +44,9 @@ enum IndicatorPalette {
 /// 实测常驻物理占用会从 10 MB 涨到 100 MB。这里只有一个 NSView + NSAttributedString，
 /// 1 Hz 重绘的开销可以忽略，也不会破坏"常驻 10 MB"这个指标。
 final class NotchIndicatorView: NSView {
+    var stagedCount = 0 {
+        didSet { if oldValue != stagedCount { needsDisplay = true } }
+    }
     private var leftMetric: IndicatorMetric = .none
     private var rightMetric: IndicatorMetric = .none
     /// 配置的耳朵长度（未乘进度）
@@ -101,9 +104,8 @@ final class NotchIndicatorView: NSView {
     private var animationFrom: CGFloat = 1
     private var animationTo: CGFloat = 0
     private var animationDuration: TimeInterval = 0.3
-    /// 刘海底边相对菜单栏底边的抬高量（黑耳底边要贴齐刘海底边，否则出现 1pt 错台）
-    private var notchBottomInset: CGFloat = 0
-    /// 物理刘海的底部圆角半径，黑耳内侧要沿同一个弧走，才能"连成一体"
+    private var earHeight: CGFloat = 0
+    /// 仅控制黑耳外侧圆角，不假设物理刘海的圆角半径
     private var notchCornerRadius: CGFloat = 10
     /// 物理刘海在屏幕上的**全局**矩形。黑耳要锚在刘海的边缘上：
     /// 内边缘钉死、外边缘往里收，才是"被刘海吸进去"；
@@ -115,12 +117,10 @@ final class NotchIndicatorView: NSView {
     private var slotCenterWidth: CGFloat = 32
     private var slotLeftWidth: CGFloat = 0
     private var slotRightWidth: CGFloat = 0
-    /// 菜单栏带高度：耳朵必须按这个算高度，**不能用 bounds.height**
-    /// —— 窗口展开后 bounds 会变成 294pt，耳朵会被拉成一根长条。
-    private var bandHeight: CGFloat = 39
     private var snapshot: SystemSnapshot?
 
     /// 与外层容器一致：不翻转（原点左下）。绘制时按左下原点算。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override var isFlipped: Bool { false }
     override var isOpaque: Bool { false }
 
@@ -133,9 +133,8 @@ final class NotchIndicatorView: NSView {
         // 仍然各多出一块黑边、看起来像被撑宽了 —— 与"完全收入灵动岛"的预期不符。
         configuredLeftEarWidth = self.leftMetric == .none ? 0 : layout.collapsedLeftExtent
         configuredRightEarWidth = self.rightMetric == .none ? 0 : layout.collapsedRightExtent
-        notchBottomInset = layout.notchBottomInset
+        earHeight = layout.indicatorHeight
         notchCornerRadius = layout.notchCornerRadius
-        bandHeight = layout.bandHeight
         notchGlobalRect = layout.geometry.notchRect
         usesSlot = layout.usesSlot
         slotGlobalRect = layout.usesSlot ? layout.slotRect : .zero
@@ -157,10 +156,7 @@ final class NotchIndicatorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard bounds.width > 1, bounds.height > 1 else { return }
-        // 黑耳的底边贴齐物理刘海底边（不是菜单栏底边），高度就与刘海一致。
-        // 菜单栏带始终贴在窗口顶部，所以用 bounds.maxY 往上推。
-        let earHeight = max(1, bandHeight - notchBottomInset)
-        let earY = bounds.height - bandHeight + notchBottomInset
+        let earY = bounds.maxY - earHeight
 
         // 文字比黑耳更早淡出：黑耳收到一半时文字就没了，不会出现"半个字贴在刘海边上"
         let textAlpha = min(max((earProgress - 0.45) / 0.55, 0), 1)
@@ -176,6 +172,12 @@ final class NotchIndicatorView: NSView {
         let notchLeft = notchGlobalRect.minX - frame.minX
         let notchRight = notchGlobalRect.maxX - frame.minX
 
+        // 只补两耳之间新增的像素行，防止刘海中部下方出现一条亮线。
+        if leftEarWidth > 0.5, rightEarWidth > 0.5, earHeight > notchGlobalRect.height {
+            IndicatorPalette.earFill.setFill()
+            NSBezierPath(rect: CGRect(x: notchLeft, y: earY, width: notchGlobalRect.width,
+                                      height: earHeight - notchGlobalRect.height)).fill()
+        }
         if leftEarWidth > 0.5 {
             // 内边缘固定在刘海左边缘，外边缘随进度往里收
             let rect = CGRect(x: notchLeft - leftEarWidth, y: earY,
@@ -189,6 +191,16 @@ final class NotchIndicatorView: NSView {
                               width: rightEarWidth, height: earHeight)
             drawEar(rect, side: .right)
             drawMetric(rightMetric, in: rect, alpha: textAlpha)
+        }
+        if stagedCount > 0, earProgress > 0.99 {
+            let center = rightEarWidth > 0 ? CGPoint(x: notchRight + rightEarWidth - 8, y: bounds.maxY - 6)
+                                           : CGPoint(x: notchRight + 13, y: bounds.maxY - earHeight / 2)
+            let badge = CGRect(x: center.x - 7, y: center.y - 5, width: 14, height: 10)
+            IndicatorPalette.gpu.setFill()
+            NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).fill()
+            let count = NSAttributedString(string: stagedCount > 9 ? "9+" : String(stagedCount), attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .bold), .foregroundColor: NSColor.black])
+            drawCentered(count, in: badge, alpha: 1)
         }
     }
 
@@ -250,6 +262,10 @@ final class NotchIndicatorView: NSView {
 
     /// 圆槽中间那块：只有一张随负载变脸的表情（两侧指标各管自己的数据）
     private func slotFaceText() -> NSAttributedString {
+        if stagedCount > 0 {
+            return NSAttributedString(string: stagedCount > 99 ? "99+" : String(stagedCount), attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold), .foregroundColor: IndicatorPalette.gpu])
+        }
         let usage = snapshot?.cpu.total ?? 0
         let face: String
         switch usage {
@@ -286,22 +302,11 @@ final class NotchIndicatorView: NSView {
 
     private enum EarSide { case left, right }
 
-    /// 画一块黑耳。
-    ///
-    /// 关键：内侧不能简单地切成直角，否则会和物理刘海的底部圆角之间漏出一道壁纸缝
-    /// （看起来"指示条和灵动岛是分离的"）。这里让内侧沿着**刘海同一个圆角弧**走，
-    /// 并且把底边多画过去一个圆角半径，正好补上刘海圆角外侧那块楔形区域 ——
-    /// 视觉上就是刘海本身变宽了。
+    /// 内侧直接延伸到刘海遮挡区，不再用两条相切的圆弧拼接。
+    /// 仅延伸背景，文字与动画仍锚定原边界；另一侧未配指标时不会被填黑。
     private func drawEar(_ rect: CGRect, side: EarSide) {
-        // 外侧下角用视觉圆角；内侧要贴物理刘海的圆角，**故意比它大 2pt**：
-        // 系统没有任何 API 能读到刘海真实的圆角半径，宁可用"多覆盖 2pt"也不要因为估小而留出一道缝。
         let radius = min(notchCornerRadius, rect.width, rect.height / 2)
-        let innerRadius = min(radius + 2, rect.width, rect.height / 2)
-        guard radius > 0.5 else {
-            IndicatorPalette.earFill.setFill()
-            NSBezierPath(rect: rect).fill()
-            return
-        }
+        let overlap = min(rect.height / 2, notchGlobalRect.width / 4)
         let bottom = rect.minY
         let top = rect.maxY
         let path = NSBezierPath()
@@ -314,10 +319,8 @@ final class NotchIndicatorView: NSView {
             path.line(to: CGPoint(x: outer, y: bottom + radius))
             path.appendArc(withCenter: CGPoint(x: outer + radius, y: bottom + radius),
                            radius: radius, startAngle: 180, endAngle: 270)
-            path.line(to: CGPoint(x: inner + innerRadius, y: bottom))
-            path.appendArc(withCenter: CGPoint(x: inner + innerRadius, y: bottom + innerRadius),
-                           radius: innerRadius, startAngle: 270, endAngle: 180, clockwise: true)
-            path.line(to: CGPoint(x: inner, y: top))
+            path.line(to: CGPoint(x: inner + overlap, y: bottom))
+            path.line(to: CGPoint(x: inner + overlap, y: top))
         case .right:
             let outer = rect.maxX
             let inner = rect.minX
@@ -325,10 +328,8 @@ final class NotchIndicatorView: NSView {
             path.line(to: CGPoint(x: outer, y: bottom + radius))
             path.appendArc(withCenter: CGPoint(x: outer - radius, y: bottom + radius),
                            radius: radius, startAngle: 0, endAngle: 270, clockwise: true)
-            path.line(to: CGPoint(x: inner - innerRadius, y: bottom))
-            path.appendArc(withCenter: CGPoint(x: inner - innerRadius, y: bottom + innerRadius),
-                           radius: innerRadius, startAngle: 270, endAngle: 360)
-            path.line(to: CGPoint(x: inner, y: top))
+            path.line(to: CGPoint(x: inner - overlap, y: bottom))
+            path.line(to: CGPoint(x: inner - overlap, y: top))
         }
         path.close()
         IndicatorPalette.earFill.setFill()

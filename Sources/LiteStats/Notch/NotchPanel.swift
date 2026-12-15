@@ -9,7 +9,8 @@ import AppKit
 ///    会让"贴着屏幕顶部"的岛颈错位。
 /// 3. `.nonactivatingPanel` 保证鼠标悬浮/点击不会抢走当前 App 的焦点。
 final class NotchPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var allowsTyping = false
+    override var canBecomeKey: Bool { allowsTyping }
     override var canBecomeMain: Bool { false }
 
     init(frame: CGRect) {
@@ -18,6 +19,8 @@ final class NotchPanel: NSPanel {
                    backing: .buffered,
                    defer: false)
         isFloatingPanel = true
+        // 剪贴板页只有搜索框需要键盘，点击历史记录不能截走前台应用的 ⌘V。
+        becomesKeyOnlyIfNeeded = true
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         backgroundColor = .clear
@@ -34,6 +37,14 @@ final class NotchPanel: NSPanel {
         isExcludedFromWindowsMenu = true
     }
 
+    /// 搜索后点选记录时，结束编辑并把键盘交回之前的应用，不改变固定/展开状态。
+    func endClipboardEditing() {
+        guard isKeyWindow, isVisible else { return }
+        makeFirstResponder(nil)
+        orderOut(nil)
+        orderFrontRegardless()
+    }
+
     /// 允许窗口贴合/越出菜单栏区域
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
@@ -42,6 +53,20 @@ final class NotchPanel: NSPanel {
 
 /// 容器视图：纯透明层，只把 SwiftUI 内容铺满。
 final class PanelContainerView: NSView {
-    // 面板没有可编辑控件，允许"第一次点击"直接生效（即使 App 未激活）
+    var onEnter: (() -> Bool)?
+    var onExit: (() -> Void)?
+    var onFiles: (([URL]) -> Bool)?
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSource == nil, sender.draggingSourceOperationMask.contains(.copy),
+              sender.draggingPasteboard.types?.contains(.fileURL) == true, onEnter?() == true else { return [] }
+        return .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { onExit?() }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { sender.draggingSource == nil }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard sender.draggingSource == nil else { return false }
+        return onFiles?(Workspace.fileURLs(sender.draggingPasteboard)) == true
+    }
+    // 允许"第一次点击"直接生效（即使 App 未激活）
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

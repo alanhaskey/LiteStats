@@ -1,21 +1,13 @@
 import AppKit
-import LiteStatsCore
 
-/// 菜单栏图标的占位实现：只负责"能退出、能改刷新率、能看到自身开销"，
-/// 不显示任何指标文本（用户要的是极简，指标都在灵动岛里）。
+/// 菜单只提供窗口和系统操作入口，工具页只从悬浮窗进入。
 @MainActor
 final class StatusItemController: NSObject {
     private let statusItem: NSStatusItem
-    private let service: MonitorService
-    private let prefs: Preferences
-
     private let onOpenSettings: () -> Void
     private let onOpenHistory: () -> Void
 
-    init(service: MonitorService, prefs: Preferences,
-         onOpenSettings: @escaping () -> Void, onOpenHistory: @escaping () -> Void) {
-        self.service = service
-        self.prefs = prefs
+    init(onOpenSettings: @escaping () -> Void, onOpenHistory: @escaping () -> Void) {
         self.onOpenSettings = onOpenSettings
         self.onOpenHistory = onOpenHistory
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -45,9 +37,10 @@ final class StatusItemController: NSObject {
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 
+    var menuTitles: [String] { statusItem.menu?.items.map(\.title) ?? [] }
+
     private func buildMenu(_ menu: NSMenu) {
-        // 菜单保持极简：历史统计 / 活动监视器 / 设置 / 退出，其余都收在设置界面里。
-        let history = NSMenuItem(title: Localization.shared.t("menu.history"), action: #selector(openHistory), keyEquivalent: "h")
+        let history = NSMenuItem(title: L("menu.history"), action: #selector(openHistory), keyEquivalent: "h")
         history.target = self
         menu.addItem(history)
 
@@ -80,11 +73,4 @@ final class StatusItemController: NSObject {
     @objc private func openHistory() {
         onOpenHistory()
     }
-
-    private static func intervalTitle(_ value: Double) -> String {
-        value < 1 ? L("interval.secondsFloat", value) : L("interval.secondsInt", Int(value))
-    }
-
-    // MARK: - Actions
-
 }

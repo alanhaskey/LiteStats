@@ -18,7 +18,7 @@ Move away and it tucks itself back in — no menu bar space, no Dock icon.
 ## Features
 
 - **Hidden in the notch** — the collapsed state blends into the notch itself, pixel by pixel
-- **Hover to open** — the panel drops down quickly; click to pin it open
+- **Hover to open** — pause for about 0.3 seconds, or click to open and pin immediately. Passing through or dragging won’t open the panel
 - **Everything at a glance** — CPU (total + per core), GPU, memory, network, disk, temperature, fans
 - **Optional indicators** — show one metric on each side of the notch while collapsed
 - **External displays too** — screens without a notch get a small always-visible pill at the top center
@@ -49,18 +49,41 @@ macOS 14 or later, Apple Silicon.
 
 | Action | Result |
 | --- | --- |
-| Move the pointer to the notch | Panel expands; data refreshes every second |
+| Pause over the notch or an indicator | Panel expands; data refreshes every second |
 | Move the pointer onto the panel | It stays open while you read |
 | Move the pointer away | Panel collapses and sampling slows down |
 | Click the notch or the panel | Pins it open (click again to unpin) |
-| Menu bar icon | History (⌘H) · Settings (⌘,) · Quit (⌘Q) |
+| Menu bar icon | History (⌘H) · Activity Monitor · Settings (⌘,) · Quit (⌘Q) |
 
 **Settings** let you choose which metric (if any) sits on each side of the notch, how wide those
 sides are, how often data refreshes, which display the panel uses, and whether to launch at login.
 
-**History** opens a window with today's hourly load, a calendar for browsing past days, and a
-per-app ranking by CPU, network or memory. You can clear it whenever you like — nothing leaves
-your Mac.
+**History** shows average CPU use, average memory and total traffic. Select a card to change the trend and app ranking, or click the date for a calendar heatmap. Comparisons use completed hours recorded in both periods.
+
+- In Last 7 days or This month, click a day and then an hour to see which processes used resources. Choose Full day to clear the filter.
+- App rows show CPU time, sampled peak memory and total traffic. Per-app history is kept for 7 days by hour and 40 days by day. Missing hourly data is never estimated from daily totals.
+- Refresh with ⌘R or clear history at any time. Data stays on your Mac.
+
+### Load events (unreleased)
+
+Go to **History → Events**. Orange dots mark days or hours with events. Select a bar to narrow the list, then open an event and hover over its timeline to inspect individual samples and process peaks.
+
+An event requires 5 seconds of sustained CPU ≥ 85%, GPU or memory ≥ 90%, combined traffic ≥ 20 MB/s, or serious/critical system thermal pressure. High load does not necessarily indicate a fault. The busiest processes are observations, not a causal diagnosis. Missing measurements are shown explicitly.
+
+Recording starts with this build, not retroactively. Up to 64 events are kept locally for 30 days and removed by Clear history.
+
+[Event list](docs/images/events.png) · [Timeline](docs/images/event-detail.png) (simulated data)
+
+### Notch tools (unreleased)
+
+- **Panel**: icon-only navigation. In Settings → Display, adjust the expanded panel from 75% to 150% or reset to 100%. The collapsed notch and indicators retain their size.
+- **Shelf**: when nonempty, this is the default tab on hover or click. Newly saved macOS screenshots (⌘⇧3, ⌘⇧4) are automatically staged as references without changing the clipboard. Disable this in Settings → Tools. Open LiteStats settings or restart after changing the screenshot folder. The red Clear action immediately removes references, never the original files. Drag Finder files or folders toward the notch. Drop to keep persistent bookmarks, not copies. Drag individual rows, a selection, or all items out. A successful external drop removes the references only; cancellation keeps them. Missing originals or disconnected volumes may make references unavailable.
+- **Clipboard**: opt in once on the Clipboard tab. Pause and resume in Settings → Tools → Clipboard. Stores 100 recent items plus favorites, including text, code, links, PNG/TIFF images and file references. Click to copy, drag to reuse or send files to the shelf. A single supported image file offers both image data and a file URL. Option-click to copy just the image. Groups, oversized or unsupported files keep their file representation. Data is local and not separately encrypted. Explicitly marked sensitive and transient items are skipped, but unmarked secrets may still be recorded. Pause before copying private content.
+- **Fan control (experimental)**: open the fan tab in the notch panel to see measured and target RPM. Choose System, Boost or Fixed RPM. Manual modes default to no timer, with optional 5-, 10- or 30-minute timers. Boost waits for macOS to start each fan, then adds a percentage of its system target at takeover (e.g. 3,200 RPM + 25% → 4,000 RPM), capped at the hardware maximum. It does not track a changing system target or compound the boost. Fixed RPM uses 100 RPM steps and can start stopped fans. With no timer, reapplying the same mode updates its target without releasing the fans first. “Adjusting speed” means measured RPM has not yet reached the target. Switching tabs or collapsing the panel does not stop control. Switching back to System, sleeping, quitting, expiration and thermal checks attempt to restore automatic mode.
+
+Install & apply asks for administrator approval to install an on-demand helper. Reuse is limited to the same user and signed build. Updating or re-signing may require approval again. Restore system control and use the … button on the fan tab to uninstall the service with administrator approval.
+
+Writes are limited to the Mac17,9 dual-fan layout. Quit other fan utilities first. Never run the main app as root. Recovery cannot be guaranteed if the helper is killed or firmware rejects a write. If restoration is unconfirmed, retry system control; shut down if that fails. Installation, hardware writes and restoration still require an authorized test.
 
 ## Build from source
 

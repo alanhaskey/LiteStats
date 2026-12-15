@@ -12,6 +12,7 @@ let package = Package(
     ],
     products: [
         .executable(name: "LiteStats", targets: ["LiteStats"]),
+        .executable(name: "LiteStatsFanHelper", targets: ["LiteStatsFanHelper"]),
         .executable(name: "litestats-probe", targets: ["LiteStatsProbe"]),
         .library(name: "LiteStatsCore", targets: ["LiteStatsCore"]),
     ],
@@ -24,6 +25,7 @@ let package = Package(
 
         // 应用层：AppKit 窗口 + SwiftUI 面板。
         .executableTarget(name: "LiteStats", dependencies: ["LiteStatsCore"]),
+        .executableTarget(name: "LiteStatsFanHelper", dependencies: ["LiteStatsCore"]),
 
         .testTarget(name: "LiteStatsCoreTests", dependencies: ["LiteStatsCore"]),
     ]

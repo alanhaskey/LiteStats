@@ -12,9 +12,17 @@ APP="$LITESTATS_ROOT/dist/LiteStats.app"
 cd "$LITESTATS_ROOT"
 
 echo "==> 编译 ($CONFIG)"
-swift build "${LITESTATS_FLAGS[@]}" -c "$CONFIG" --product LiteStats
-
+swift build "${LITESTATS_FLAGS[@]}" -c "$CONFIG" --product LiteStatsFanHelper
 BIN_DIR="$(litestats_bin_dir "$CONFIG")"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+cp "$BIN_DIR/LiteStatsFanHelper" "$STAGE/LiteStatsFanHelper"
+codesign --force --sign - --options runtime "$STAGE/LiteStatsFanHelper"
+HASH="$(/usr/bin/shasum -a 256 < "$STAGE/LiteStatsFanHelper" | cut -d' ' -f1)"
+# 把授权辅助程序的摘要固定到已链接的主程序，而不是从可替换的旁表读取。
+printf '%s' "$HASH" > "$STAGE/helper.sha256"
+swift build "${LITESTATS_FLAGS[@]}" -c "$CONFIG" --product LiteStats \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __fan_sha256 -Xlinker "$STAGE/helper.sha256"
 if [[ ! -x "$BIN_DIR/LiteStats" ]]; then
   echo "找不到可执行文件：$BIN_DIR/LiteStats" >&2
   exit 1
@@ -22,7 +30,8 @@ fi
 
 echo "==> 组装 $APP"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
+cp "$STAGE/LiteStatsFanHelper" "$APP/Contents/Helpers/LiteStatsFanHelper"
 cp "$BIN_DIR/LiteStats" "$APP/Contents/MacOS/LiteStats"
 cp "$LITESTATS_ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 if [[ -f "$LITESTATS_ROOT/Resources/AppIcon.icns" ]]; then
@@ -31,8 +40,8 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 echo "==> 临时签名（ad-hoc）"
-codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "  （ad-hoc 签名失败，不影响本机运行）"
-codesign --verify --verbose=1 "$APP" 2>&1 | tail -2 || true
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict --verbose=1 "$APP"
 
 echo
 echo "完成：$APP"

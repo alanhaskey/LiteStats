@@ -115,6 +115,8 @@ struct ScreenGeometry: Equatable {
 /// 面板布局：由 `ScreenGeometry` 推导收起/展开两态窗口 frame 与 SwiftUI 绘制区域。
 struct PanelLayout: Equatable {
     var geometry: ScreenGeometry
+    /// 只缩放实际内容和操作热区，菜单栏带、刘海和两侧指示条不参与缩放。
+    var contentScale: CGFloat = 1
     /// 展开面板体宽度
     var panelWidth: CGFloat = 400
     /// 展开面板体高度（不含菜单栏带）
@@ -198,11 +200,12 @@ struct PanelLayout: Equatable {
     /// 所以展开态的岛颈不带任何多余的黑耳 —— 展开后只剩"刘海 + 下方面板"。
     var tabRect: CGRect { notchRect }
 
-    /// 物理刘海的底边比菜单栏底边高出的量（本机 39 - 38 = 1pt）。
-    /// 收起态的黑耳要和物理刘海"无缝连成一体"，所以它的底边必须贴齐**刘海**底边，
-    /// 而不是菜单栏底边；否则会多出一条 1pt 的错台。
-    var notchBottomInset: CGFloat {
-        max(0, bandHeight - geometry.notchRect.height)
+    /// 系统报告的缺口比菜单栏短 1pt 时，2× 屏底部会露出两行像素。
+    /// 只补齐带内实际存在的空隙，最多两物理像素；不改变圆槽或窗口大小。
+    var indicatorHeight: CGFloat {
+        let scale = max(geometry.backingScale, 1)
+        let notchPixels = (geometry.notchRect.height * scale).rounded()
+        return min(bandHeight, (notchPixels + 2) / scale)
     }
 
     /// 缺口底部圆角半径。物理刘海的真实半径系统读不到，按机型取经验值 10pt。
@@ -266,8 +269,11 @@ struct PanelLayout: Equatable {
         return bodyGlobal.insetBy(dx: -slack, dy: -slack).contains(point)
     }
 
-    /// 收起态是否应该开始展开
+    /// 展开只认刘海和可见指标，不把窗口两侧的透明余量当作入口。
     func shouldExpand(point: CGPoint) -> Bool {
-        collapsedFrame.insetBy(dx: -1, dy: -1).contains(point)
+        if usesSlot { return slotRect.contains(point) }
+        let notch = geometry.notchRect
+        return point.x >= notch.minX - leftEarWidth && point.x <= notch.maxX + rightEarWidth
+            && point.y >= geometry.screenTop - indicatorHeight && point.y <= geometry.screenTop
     }
 }

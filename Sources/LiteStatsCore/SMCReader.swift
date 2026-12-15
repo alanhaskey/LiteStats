@@ -23,18 +23,19 @@ import IOKit
 
 // MARK: - AppleSMC 数据结构（80 字节，布局不可改）
 
-struct SMCKeyData {
-    var key: UInt32 = 0
+package struct SMCKeyData {
+    package init() {}
+    package var key: UInt32 = 0
     var major: UInt8 = 0, minor: UInt8 = 0, build: UInt8 = 0, reserved: UInt8 = 0
     var release: UInt16 = 0
     var version: UInt16 = 0, length: UInt16 = 0
     var cpuPLimit: UInt32 = 0, gpuPLimit: UInt32 = 0, memPLimit: UInt32 = 0
-    var dataSize: UInt32 = 0, dataType: UInt32 = 0
+    package var dataSize: UInt32 = 0, dataType: UInt32 = 0
     /// ⚠️ 这 3 个 pad 不能省：省掉后 stride 变成 76，selector 2 报 kIOReturnBadArgument。
     var attrs: UInt8 = 0, pad0: UInt8 = 0, pad1: UInt8 = 0, pad2: UInt8 = 0
-    var result: UInt8 = 0, status: UInt8 = 0, data8: UInt8 = 0
+    package var result: UInt8 = 0, status: UInt8 = 0, data8: UInt8 = 0
     var data32: UInt32 = 0
-    var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+    package var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                 UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                 UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
                 UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
@@ -42,7 +43,7 @@ struct SMCKeyData {
          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
     /// 实测 80；单测里会断言（防止有人"顺手清理"那 3 个 pad）。
-    static let layoutStride = 80
+    package static let layoutStride = 80
 }
 
 // MARK: - 字节解析（纯函数，可单测）
@@ -106,7 +107,7 @@ struct SMCValue: Equatable {
 // MARK: - 客户端
 
 /// 线程安全：只在 `SystemMonitor` 的锁内使用，自身不加锁。
-final class SMCReader {
+package final class SMCReader {
     /// kSMCUserClientMethodReadKeyInfo / ReadKey / ReadIndex（AppleSMC 用户客户端的 selector 固定为 2）
     private static let kernelSelector: UInt32 = 2
     private static let commandReadKey: UInt8 = 5
@@ -131,7 +132,7 @@ final class SMCReader {
     private let lookupRetryTicks = 10
 
     /// 测试可以传一个不存在的服务名来验证降级路径。
-    init(serviceName: String = "AppleSMC") {
+    package init(serviceName: String = "AppleSMC") {
         self.serviceName = serviceName
     }
 
@@ -140,7 +141,7 @@ final class SMCReader {
     var isAvailable: Bool { connection != 0 }
 
     /// 确保连接可用（带失败退避）。`tick` 是调用方的单调递增计数。
-    func ensureOpen(tick: Int) -> Bool {
+    package func ensureOpen(tick: Int) -> Bool {
         if connection != 0 { return true }
         if lastLookupTick != Int.min, tick - lastLookupTick < lookupRetryTicks { return false }
         lastLookupTick = tick
@@ -219,6 +220,12 @@ final class SMCReader {
         return fans
     }
 
+    package func checkedFanNumber(_ key: String, type: String, size: UInt32) throws -> Double {
+        guard let v = value(key), v.type.trimmingCharacters(in: .whitespaces) == type,
+              v.size == size, let n = v.number, n.isFinite else { throw FanFailure.sensor }
+        return n
+    }
+
     /// 转速合理性：0 是合法的（风扇停转），负数和 > 30000 rpm 是垃圾值 → nil。
     private static func saneRPM(_ value: Double?) -> Double? {
         guard let value, value.isFinite, value >= 0, value <= 30000 else { return nil }
@@ -260,18 +267,18 @@ final class SMCReader {
     }
 
     /// 调一次 AppleSMC 用户客户端方法（selector 2）。失败返回 nil。
-    private func call(_ input: inout SMCKeyData) -> SMCKeyData? {
+    package func call(_ input: inout SMCKeyData) -> SMCKeyData? {
         var output = SMCKeyData()
         var outputSize = SMCKeyData.layoutStride
         let result = IOConnectCallStructMethod(connection, Self.kernelSelector,
                                               &input, SMCKeyData.layoutStride,
                                               &output, &outputSize)
-        guard result == KERN_SUCCESS else { return nil }
+        guard result == KERN_SUCCESS, outputSize == SMCKeyData.layoutStride else { return nil }
         return output
     }
 
     /// "F0Ac" → 四字符 UInt32（大端打包，和 SMC 的键表示一致）。
-    private static func fourCC(_ key: String) -> UInt32 {
+    package static func fourCC(_ key: String) -> UInt32 {
         var value: UInt32 = 0
         for byte in key.utf8.prefix(4) { value = (value << 8) | UInt32(byte) }
         return value
@@ -282,5 +289,16 @@ final class SMCReader {
         let bytes = [UInt8((value >> 24) & 0xff), UInt8((value >> 16) & 0xff),
                      UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
         return String(bytes: bytes, encoding: .ascii) ?? ""
+    }
+}
+
+/// 仅随可见的风扇页存活，避免为了实时转速加快全量温度和历史采样。
+package actor FanTelemetry {
+    private let reader = SMCReader()
+    private var tick = 0
+    package init() {}
+    package func read() -> [FanReading] {
+        tick += 1
+        return reader.ensureOpen(tick: tick) ? reader.fanReadings() : []
     }
 }
