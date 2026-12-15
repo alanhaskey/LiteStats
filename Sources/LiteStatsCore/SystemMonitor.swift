@@ -89,13 +89,15 @@ public final class SystemMonitor: @unchecked Sendable {
                                 idle: cpu.idle, perCore: cpu.perCore, coreCount: cpu.coreCount,
                                 load1: cpu.load1, load5: cpu.load5, load15: cpu.load15)
 
-        return SystemSnapshot(timestamp: Date(),
+        let now = Date()
+        return SystemSnapshot(timestamp: now,
                               cpu: cpuStats,
                               memory: memory,
                               gpu: gpu,
                               network: network,
                               disk: disk,
-                              uptime: ProcessInfo.processInfo.systemUptime,
+                              uptime: Self.uptime(at: now),
+                              awakeTime: ProcessInfo.processInfo.systemUptime,
                               thermalState: ProcessInfo.processInfo.thermalState,
                               sampleIndex: index,
                               thermal: thermal)
@@ -114,6 +116,20 @@ public final class SystemMonitor: @unchecked Sendable {
         networkSensor.reset()
         nextSampleIndex = 0
         tick = 0
+    }
+
+    /// 以系统报告的启动时刻为准，不缓存可能随校时变化的墙钟时间。
+    /// 极少数无法读取内核时间的情况下，退回睡眠中仍会推进的单调时钟。
+    private static func uptime(at now: Date) -> TimeInterval {
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.size
+        var key = [CTL_KERN, KERN_BOOTTIME]
+        if sysctl(&key, 2, &boot, &size, nil, 0) == 0, size == MemoryLayout<timeval>.size, boot.tv_sec > 0 {
+            let seconds = Double(boot.tv_sec) + Double(boot.tv_usec) / 1_000_000
+            let elapsed = now.timeIntervalSince1970 - seconds
+            if elapsed >= 0 { return elapsed }
+        }
+        return Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
     }
 
     /// 单调时钟秒数（不受系统时间调整影响），用于网络速率的时间差。

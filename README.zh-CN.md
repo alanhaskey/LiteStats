@@ -3,7 +3,7 @@
 <img src="docs/images/icon.png" width="110" align="right" alt="LiteStats 图标" />
 
 ![平台](https://img.shields.io/badge/platform-macOS%2014%2B-black)
-![版本](https://img.shields.io/badge/version-1.4.0-blue)
+![版本](https://img.shields.io/badge/version-2.0.0-blue)
 ![许可](https://img.shields.io/badge/license-MIT-green)
 
 **一个住在 MacBook 刘海里的轻量系统监控。**
@@ -37,7 +37,7 @@ macOS 14 或更高版本，Apple Silicon。
 
 ## 安装
 
-1. 到 [Releases](https://github.com/alanhaskey/LiteStats/releases) 下载 `LiteStats-1.4.0.dmg`
+1. 到 [Releases](https://github.com/alanhaskey/LiteStats/releases) 下载 `LiteStats-2.0.0.dmg`
 2. 打开后把 **LiteStats** 拖进「应用程序」
 3. 启动即可 —— 应用常驻后台，不显示 Dock 图标
 
@@ -53,6 +53,7 @@ macOS 14 或更高版本，Apple Silicon。
 | 鼠标移到面板上 | 保持展开，可以慢慢看 |
 | 鼠标移开 | 面板收起，采样自动放慢 |
 | 点击刘海或面板 | 固定展开（再点一次取消） |
+| 悬停在监控页的「已开机」上 | 查看上次启动的日期和时间；开机时长包含睡眠，历史记录时长不包含睡眠 |
 | 菜单栏图标 | 历史统计（⌘H）· 活动监视器 · 设置（⌘,）· 退出（⌘Q） |
 
 **设置**里可以选择刘海两侧各显示哪个指标（也可以都不显示）、两侧的宽度、数据刷新频率、
@@ -64,7 +65,7 @@ macOS 14 或更高版本，Apple Silicon。
 - 应用 CPU 显示累计核心时间，内存显示采样峰值。应用小时明细保留 7 天，日汇总保留 40 天，不会把全天数据当作某小时的记录。
 - 历史数据只保存在本机，可手动刷新（⌘R）或清空。
 
-### 异常事件（未发布）
+### 异常事件
 
 打开「历史统计 → 异常事件」。橙点标记发生事件的日期或小时，点选柱形可缩小范围。打开一条事件，可以切换指标，悬停查看现场曲线及时间，查看同期各项占用最高的进程。
 
@@ -74,7 +75,7 @@ macOS 14 或更高版本，Apple Silicon。
 
 [事件列表](docs/images/events.png) · [现场曲线](docs/images/event-detail.png)（模拟数据）
 
-### 刘海工具（未发布）
+### 刘海工具
 
 - **悬浮窗**：监控、文件暂存、剪贴板和风扇控制使用图标导航。设置 → 显示位置 → 悬浮窗缩放可调至 75%–150%，也可一键恢复 100%。收起时不改变刘海和指示条大小。
 - **文件暂存**：暂存区非空时，悬浮或点击刘海默认打开文件暂存。默认把 ⌘⇧3、⌘⇧4 等新保存的系统截图自动加入暂存，文件落盘后生效，不改变剪贴板。「设置 → 效率工具」可关闭；更改系统截图目录后打开一次 LiteStats 设置或重启应用。红色「清空」立即移除全部引用，不删除原文件。从 Finder 拖文件或文件夹靠近刘海，出现提示后继续靠近，松开即可暂存。点击左侧圆圈多选，拖一行或拖「全部拖出」。外部应用接收后清除对应引用；取消则保留。原文件不会被删除或移动。重启后仍保留书签，磁盘离线或原文件已删除时可能不可用。

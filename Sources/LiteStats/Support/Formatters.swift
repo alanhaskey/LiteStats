@@ -46,14 +46,14 @@ enum Fmt {
         "\(Int((min(max(value, 0), 1) * 100).rounded()))"
     }
 
-    /// 秒 → “3 天 4 小时”
+    /// 秒 → “3 天 4 小时 5 分”
     @MainActor
     static func uptime(_ seconds: TimeInterval) -> String {
         let total = Int(seconds)
         let days = total / 86400
         let hours = (total % 86400) / 3600
         let minutes = (total % 3600) / 60
-        if days > 0 { return Localization.shared.t("uptime.daysHours", days, hours) }
+        if days > 0 { return Localization.shared.t("uptime.daysHoursMinutes", days, hours, minutes) }
         if hours > 0 { return Localization.shared.t("uptime.hoursMinutes", hours, minutes) }
         return Localization.shared.t("uptime.minutes", minutes)
     }

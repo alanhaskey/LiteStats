@@ -164,6 +164,9 @@ enum SelfTest {
         }
         info("当前语言：\(LanguageStore.shared.current.rawValue)")
 
+        check("开机超过一天仍显示到分钟", Fmt.uptime(90_125) == L("uptime.daysHoursMinutes", 1, 1, 2))
+        check("开机时长按完整分钟显示", Fmt.uptime(36_964) == L("uptime.hoursMinutes", 10, 16))
+
         // MARK: 3. 命中判定
 
         let topCenter = CGPoint(x: geometry.anchorX, y: geometry.screenTop - 8)
@@ -977,7 +980,7 @@ enum SelfTest {
                     timestamp: stamp, cpu: cpu, memory: base.memory, gpu: base.gpu,
                     network: NetworkStats(download: factor * 12_000, upload: factor * 2_000,
                                           received: 0, sent: 0, interfaceName: nil, isConnected: true),
-                    disk: base.disk, uptime: base.uptime, thermalState: base.thermalState,
+                    disk: base.disk, uptime: base.uptime, awakeTime: base.awakeTime, thermalState: base.thermalState,
                     sampleIndex: 1, thermal: base.thermal)
                 store.record(snapshot: snapshot, interval: 3600)
                 let names = ["Xcode", "Safari", "WindowServer", "Finder", "Mail", "Music"]

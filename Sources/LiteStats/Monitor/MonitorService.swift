@@ -54,7 +54,7 @@ final class MonitorService {
 
     /// 每拍数据到达时回调。常驻指示条走这条路（纯 AppKit 绘制，不经过 SwiftUI）。
     var onSnapshot: ((SystemSnapshot, TimeInterval) -> Void)?
-    private var previousUptime: TimeInterval?
+    private var previousAwakeTime: TimeInterval?
 
     private let monitor: SystemMonitor
     private let queue = DispatchQueue(label: "com.litestats.sampler", qos: .utility)
@@ -129,7 +129,7 @@ final class MonitorService {
         timer?.cancel()
         timer = nil
         started = false
-        previousUptime = nil
+        previousAwakeTime = nil
         capturingEvent = false
         onSuspend?()
     }
@@ -174,9 +174,9 @@ final class MonitorService {
         gpuHistory.append(snap.gpu.utilization ?? 0)
         downHistory.append(snap.network.download)
         upHistory.append(snap.network.upload)
-        // 变频、悬浮补拍时实际间隔并非配置值。启动和唤醒首拍只建立基线。
-        let elapsed = previousUptime.map { snap.uptime - $0 } ?? 0
-        if started { previousUptime = snap.uptime }
+        // 只按清醒时间差积分，不能把睡眠或校时跳变算作负载。启动和唤醒首拍只建立基线。
+        let elapsed = previousAwakeTime.map { snap.awakeTime - $0 } ?? 0
+        if started { previousAwakeTime = snap.awakeTime }
         onSnapshot?(snap, elapsed)
     }
 

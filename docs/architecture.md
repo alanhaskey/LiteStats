@@ -84,7 +84,9 @@ public struct SystemSnapshot: Sendable {
     public let gpu: GPUStats
     public let network: NetworkStats
     public let disk: DiskStats?
-    public let uptime: TimeInterval
+    public let uptime: TimeInterval         // 自启动至采样，包含睡眠
+    public var bootDate: Date { get }
+    public let awakeTime: TimeInterval      // 不含睡眠，计算采样间隔
     public let thermalState: ProcessInfo.ThermalState
     public let sampleIndex: Int              // 0 = 基线采样
 }
@@ -124,7 +126,8 @@ public final class SystemMonitor: @unchecked Sendable {
 | GPU | `IOServiceMatching("IOAccelerator")` → `PerformanceStatistics["Device Utilization %"]` | 实测 `AGXAcceleratorG17X`，**缓存句柄**，别每拍全量枚举 |
 | 网络 | `getifaddrs` + `if_data`（`AF_LINK`） | 主接口优先用 `SCDynamicStore` 的 `State:/Network/Global/IPv4 → PrimaryInterface`，避免 utun/bridge 重复计数 |
 | 磁盘 | `statfs("/")` | `f_blocks/f_bavail × f_bsize` |
-| 开机时长/热状态 | `ProcessInfo` | |
+| 开机时长 | `kern.boottime` | 采样时间减内核启动时间，包含睡眠；读取失败退回 `CLOCK_MONOTONIC` |
+| 清醒时长/热状态 | `ProcessInfo` | `systemUptime` 用于历史积分，不作为已开机时长 |
 
 ## 5. 窗口层设计（Lead）
 
@@ -209,7 +212,7 @@ public final class SystemMonitor: @unchecked Sendable {
 | 应用小时 | `app-hours.bin` | 7 天，按完整自然日清理 |
 | 应用日汇总 | `app-days.bin` | 40 天 |
 
-- `MonitorService` 以相邻快照的 `uptime` 差值积分，忽略启动、唤醒的基线，不再把悬浮补采算成一次完整刷新周期。
+- `MonitorService` 以相邻快照的 `awakeTime` 差值积分，忽略启动、唤醒的基线，不再把悬浮补采算成一次完整刷新周期。
 - `HistoryReport` 在打开历史窗口、切换范围或刷新时才查询。日历按需加载，悬停仅预览；点入某小时才查询 `[整点, 下一整点)` 的应用。没有新增常驻采样或计时器。
 - 每小时 CPU 平均占用 = 核心秒 ÷ 记录秒数 ÷ 逻辑核心数。周、月按天汇总；无采样与 0 占用分开，夏令时按实际 23/25 小时分桶。与前一天、前七天或上月比较时只取两边有记录的已结束对应小时，缺失的月末日期不参与。
 - 应用按进程名汇总。小时明细过期时只提供日级排行，不给用户伪造某小时的数值。旧版已覆盖且已丢失小时明细的应用日数据无法恢复。
@@ -316,7 +319,7 @@ public final class SystemMonitor: @unchecked Sendable {
   界面显示的是本地化后的"Wi-Fi / 以太网"，而不是 en0 这种标识。
 
 
-## 15. 异常事件（未发布）
+## 15. 异常事件
 
 `HistoryStore` 在原有锁内驱动 `LoadEventDetector`，读取同一份 `SystemSnapshot` 和进程增量，不并行启动第二套监控。普通时段仅在内存中暂存最近 10 秒的简化采样点；不写逐秒日志。
 

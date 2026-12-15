@@ -3,7 +3,7 @@
 <img src="docs/images/icon.png" width="110" align="right" alt="LiteStats icon" />
 
 ![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-black)
-![Version](https://img.shields.io/badge/version-1.4.0-blue)
+![Version](https://img.shields.io/badge/version-2.0.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **A lightweight system monitor that lives in the MacBook notch.**
@@ -37,7 +37,7 @@ macOS 14 or later, Apple Silicon.
 
 ## Install
 
-1. Download `LiteStats-1.4.0.dmg` from [Releases](https://github.com/alanhaskey/LiteStats/releases)
+1. Download `LiteStats-2.0.0.dmg` from [Releases](https://github.com/alanhaskey/LiteStats/releases)
 2. Open it and drag **LiteStats** into *Applications*
 3. Launch it — the app runs in the background with no Dock icon
 
@@ -53,6 +53,7 @@ macOS 14 or later, Apple Silicon.
 | Move the pointer onto the panel | It stays open while you read |
 | Move the pointer away | Panel collapses and sampling slows down |
 | Click the notch or the panel | Pins it open (click again to unpin) |
+| Hover over uptime on the Monitor tab | See the last boot date and time. Uptime includes sleep; recorded activity does not. |
 | Menu bar icon | History (⌘H) · Activity Monitor · Settings (⌘,) · Quit (⌘Q) |
 
 **Settings** let you choose which metric (if any) sits on each side of the notch, how wide those
@@ -64,7 +65,7 @@ sides are, how often data refreshes, which display the panel uses, and whether t
 - App rows show CPU time, sampled peak memory and total traffic. Per-app history is kept for 7 days by hour and 40 days by day. Missing hourly data is never estimated from daily totals.
 - Refresh with ⌘R or clear history at any time. Data stays on your Mac.
 
-### Load events (unreleased)
+### Load events
 
 Go to **History → Events**. Orange dots mark days or hours with events. Select a bar to narrow the list, then open an event and hover over its timeline to inspect individual samples and process peaks.
 
@@ -74,7 +75,7 @@ Recording starts with this build, not retroactively. Up to 64 events are kept lo
 
 [Event list](docs/images/events.png) · [Timeline](docs/images/event-detail.png) (simulated data)
 
-### Notch tools (unreleased)
+### Notch tools
 
 - **Panel**: icon-only navigation. In Settings → Display, adjust the expanded panel from 75% to 150% or reset to 100%. The collapsed notch and indicators retain their size.
 - **Shelf**: when nonempty, this is the default tab on hover or click. Newly saved macOS screenshots (⌘⇧3, ⌘⇧4) are automatically staged as references without changing the clipboard. Disable this in Settings → Tools. Open LiteStats settings or restart after changing the screenshot folder. The red Clear action immediately removes references, never the original files. Drag Finder files or folders toward the notch. Drop to keep persistent bookmarks, not copies. Drag individual rows, a selection, or all items out. A successful external drop removes the references only; cancellation keeps them. Missing originals or disconnected volumes may make references unavailable.

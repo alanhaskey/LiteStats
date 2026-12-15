@@ -128,6 +128,8 @@ final class ProbeReporter {
         out += "\"iface\":\(iface),\"connected\":\(s.network.isConnected)},"
         out += "\"disk\":\(disk),"
         out += "\"uptime\":\(number(s.uptime, decimals: 3)),"
+        out += "\"awakeTime\":\(number(s.awakeTime, decimals: 3)),"
+        out += "\"bootDate\":\"\(timestampFormatter.string(from: s.bootDate))\","
         // ProcessInfo 的热压力状态改名为 thermalState：thermal 这个 key 留给下面的温度/风扇对象。
         out += "\"thermalState\":\"\(thermalName(s.thermalState))\","
         out += "\"thermal\":\(thermalJSON(s.thermal)),"

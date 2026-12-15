@@ -351,7 +351,13 @@ struct MetricsContent: View {
         HStack(spacing: 0) {
             Text(diskText)
             Spacer(minLength: 6)
-            Text(snap.map { L("panel.uptime", Fmt.uptime($0.uptime)) } ?? "—")
+            if let snap {
+                let date = snap.bootDate.formatted(Date.FormatStyle(date: .numeric, time: .standard, locale: Localization.shared.locale))
+                Text(L("panel.uptime", Fmt.uptime(snap.uptime)))
+                    .help(L("panel.bootDate", date))
+            } else {
+                Text("—")
+            }
         }
         .font(.system(size: 9))
         .foregroundStyle(Theme.subtle)
@@ -361,7 +367,6 @@ struct MetricsContent: View {
 
     private var diskText: String {
         guard let disk = snap?.disk else { return L("panel.diskEmpty") }
-        var text = L("panel.disk", Fmt.percent(disk.usage, decimals: 0), Fmt.bytes(disk.free))
-        return text
+        return L("panel.disk", Fmt.percent(disk.usage, decimals: 0), Fmt.bytes(disk.free))
     }
 }

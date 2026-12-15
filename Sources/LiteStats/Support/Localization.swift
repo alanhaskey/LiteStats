@@ -332,7 +332,8 @@ final class Localization {
         "panel.disk": Entry(zh: "磁盘 %@ 已用 · 可用 %@", en: "Disk %@ used · %@ free"),
 
         // 运行时长
-        "uptime.daysHours": Entry(zh: "%d 天 %d 小时", en: "%dd %dh"),
+        "panel.bootDate": Entry(zh: "上次启动：%@（开机时长含睡眠）", en: "Last boot: %@ (uptime includes sleep)"),
+        "uptime.daysHoursMinutes": Entry(zh: "%d 天 %d 小时 %d 分", en: "%dd %dh %dm"),
         "uptime.hoursMinutes": Entry(zh: "%d 小时 %d 分", en: "%dh %dm"),
         "uptime.minutes": Entry(zh: "%d 分", en: "%dm"),
 

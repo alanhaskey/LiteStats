@@ -203,7 +203,11 @@ public struct SystemSnapshot: Sendable {
     public let gpu: GPUStats
     public let network: NetworkStats
     public let disk: DiskStats?
+    /// 上次系统启动至快照的时长，包含睡眠，用于展示。
     public let uptime: TimeInterval
+    public var bootDate: Date { timestamp.addingTimeInterval(-uptime) }
+    /// 仅系统清醒期间推进，用于计算采样间隔，不能用展示时长替代。
+    public let awakeTime: TimeInterval
     public let thermalState: ProcessInfo.ThermalState
     /// 第几次采样；0 表示基线采样（此时 CPU/网络速率为 0）
     public let sampleIndex: Int
@@ -214,6 +218,15 @@ public struct SystemSnapshot: Sendable {
                 network: NetworkStats, disk: DiskStats?, uptime: TimeInterval,
                 thermalState: ProcessInfo.ThermalState, sampleIndex: Int,
                 thermal: ThermalStats = .unavailable) {
+        self.init(timestamp: timestamp, cpu: cpu, memory: memory, gpu: gpu, network: network,
+                  disk: disk, uptime: uptime, awakeTime: uptime, thermalState: thermalState,
+                  sampleIndex: sampleIndex, thermal: thermal)
+    }
+
+    package init(timestamp: Date, cpu: CPUStats, memory: MemoryStats, gpu: GPUStats,
+                network: NetworkStats, disk: DiskStats?, uptime: TimeInterval, awakeTime: TimeInterval,
+                thermalState: ProcessInfo.ThermalState, sampleIndex: Int,
+                thermal: ThermalStats = .unavailable) {
         self.timestamp = timestamp
         self.cpu = cpu
         self.memory = memory
@@ -221,6 +234,7 @@ public struct SystemSnapshot: Sendable {
         self.network = network
         self.disk = disk
         self.uptime = uptime
+        self.awakeTime = awakeTime
         self.thermalState = thermalState
         self.sampleIndex = sampleIndex
         self.thermal = thermal

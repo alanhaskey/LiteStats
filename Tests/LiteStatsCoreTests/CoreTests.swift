@@ -1,5 +1,6 @@
 // 采样器契约冒烟测试：基线语义（首次 sample / reset 后 sampleIndex == 0、增量为 0）
 // 与线程安全。这里会真的调用系统调用（sysctl / mach），属于集成冒烟，不做数值断言。
+import Darwin
 import Foundation
 import Testing
 @testable import LiteStatsCore
@@ -29,6 +30,17 @@ struct SystemMonitorTests {
         #expect(second.cpu.perCore.allSatisfy { $0 >= 0 && $0 <= 1 })
         #expect(second.network.download >= 0)
         #expect(second.network.upload >= 0)
+    }
+
+    @Test func uptimeMatchesKernelBootAndSamplingExcludesSleep() throws {
+        let snapshot = SystemMonitor().sample()
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.size
+        try #require(sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0)
+        let epoch = Double(boot.tv_sec) + Double(boot.tv_usec) / 1_000_000
+        #expect(abs(snapshot.bootDate.timeIntervalSince1970 - epoch) < 1)
+        #expect(abs(snapshot.awakeTime - ProcessInfo.processInfo.systemUptime) < 1)
+        #expect(snapshot.uptime + 1 >= snapshot.awakeTime)
     }
 
     @Test func resetRestoresBaseline() {
