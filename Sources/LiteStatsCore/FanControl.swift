@@ -1,16 +1,5 @@
 import Foundation
-import Darwin
 import OSLog
-
-package enum FanCompatibility {
-    // 写入权限按具体机型放行，不能仅凭风扇数推断寄存器可写。
-    package static let supported: Bool = {
-        var model = [CChar](repeating: 0, count: 128)
-        var count = model.count
-        guard sysctlbyname("hw.model", &model, &count, nil, 0) == 0 else { return false }
-        return String(decoding: model.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "Mac17,9"
-    }()
-}
 
 /// 每次应用一份只读策略；0 代表不设置截止时间，不代表免除心跳或热保护。
 public struct FanRequest: Codable, Sendable, Equatable {
@@ -45,17 +34,35 @@ package struct FanSample {
     package init(fans: [FanReading], modes: [Int], hottest: Double?, pressure: ProcessInfo.ThermalState) {
         self.fans = fans; self.modes = modes; self.hottest = hottest; self.pressure = pressure
     }
+
+    static func validLimits(_ low: Double, _ high: Double) -> Bool {
+        (1000...5000).contains(low) && (5000...10000).contains(high) && low < high
+    }
+
+    func validate(for layout: FanLayout) throws -> Double {
+        guard let hottest, (10...125).contains(hottest) else { throw FanFailure.sensor }
+        guard layout.matches(fans), modes.count == fans.count, modes.allSatisfy({ $0 == 0 || $0 == 1 }) else {
+            throw FanFailure.unsupported
+        }
+        for fan in fans {
+            guard let low = fan.minRPM, let high = fan.maxRPM, let rpm = fan.rpm, let target = fan.targetRPM,
+                  Self.validLimits(low, high), (0...high + 500).contains(rpm),
+                  (0...high + 1).contains(target) else { throw FanFailure.sensor }
+        }
+        return hottest
+    }
 }
 
 package protocol FanDriver: AnyObject {
-    func bothStoppedInAutomaticMode() throws -> Bool
+    var layout: FanLayout { get }
+    func allStoppedInAutomaticMode() throws -> Bool
     func read() throws -> FanSample
     func mode(_ index: Int) throws -> Int
     func setManual(_ manual: Bool, index: Int) throws
     func setRPM(_ rpm: Int, index: Int) throws
 }
 
-/// 只在辅助进程中实例化。双风扇视为一个事务，任何一步失败都归还已触碰的风扇。
+/// 只在辅助进程中实例化。同一布局的全部风扇视为一个事务，任何一步失败都归还已触碰的风扇。
 package final class FanGovernor {
     private let driver: any FanDriver
     private var plan: FanPlan
@@ -154,16 +161,9 @@ package final class FanGovernor {
     private func update(at now: ContinuousClock.Instant) throws {
         guard plan.valid, plan.mode != .automatic else { throw FanFailure.invalid }
         // 全停时没有已接管的电机，只探测起转；首次写入和所有手动心跳仍须完整热检查。
-        if plan.mode == .boost, !manual, !cooling, try driver.bothStoppedInAutomaticMode() { return }
+        if plan.mode == .boost, !manual, !cooling, try driver.allStoppedInAutomaticMode() { return }
         let sample = try driver.read()
-        guard let heat = sample.hottest, (10...125).contains(heat) else { throw FanFailure.sensor }
-        guard sample.fans.map(\.index) == [0, 1], sample.modes.count == 2 else { throw FanFailure.unsupported }
-        // 温度和两只转速传感器都必须可信；不能把无效读数当成可恢复的温度波动。
-        for fan in sample.fans {
-            guard let low = fan.minRPM, let high = fan.maxRPM, let rpm = fan.rpm, let target = fan.targetRPM,
-                  (1000...5000).contains(low), (5000...10000).contains(high), low < high,
-                  (0...high + 500).contains(rpm), (0...high + 1).contains(target) else { throw FanFailure.sensor }
-        }
+        let heat = try sample.validate(for: driver.layout)
         if plan.mode == .boost {
             for index in sample.modes.indices where owned[index] == nil && sample.modes[index] != 0 {
                 throw FanFailure.occupied
@@ -234,7 +234,7 @@ package final class FanGovernor {
     /// 正常结束只释放本次控制的风扇；只有显式恢复请求才检查全部风扇。
     package func restore(all: Bool = false) throws {
         var failed = false
-        for index in all ? [0, 1] : owned.keys.sorted() {
+        for index in all ? Array(driver.layout.indices) : owned.keys.sorted() {
             if (try? driver.mode(index)) != 0 { try? driver.setManual(false, index: index) }
             if (try? driver.mode(index)) == 0 { owned[index] = nil }
             else { failed = true }

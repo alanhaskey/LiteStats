@@ -87,7 +87,7 @@ Recording starts with this build, not retroactively. Up to 64 events are kept lo
 
 Install & apply asks for administrator approval to install an on-demand helper. Reuse is limited to the same user and signed build. Updating or re-signing may require approval again. Restore system control and use the … button on the fan tab to uninstall the service with administrator approval.
 
-Writes are limited to the Mac17,9 dual-fan layout. Quit other fan utilities first. Never run the main app as root. Recovery cannot be guaranteed if the helper is killed or firmware rejects a write. If restoration is unconfirmed, retry system control; shut down if that fails. Installation, hardware writes and restoration still require an authorized test.
+Fan control is limited to the dual-fan `Mac17,9` and single-fan `Mac18,1` (14-inch M6, experimental, not yet verified on M6 hardware). A read-only check of fan count, modes, RPM limits and chip temperature runs before requesting installation privileges. Quit other fan utilities first. Never run the main app as root. Recovery cannot be guaranteed if the helper is killed or firmware rejects a write. If restoration is unconfirmed, retry system control; shut down if that fails. Installation, hardware writes and restoration still require an authorized test.
 
 ## Build from source
 

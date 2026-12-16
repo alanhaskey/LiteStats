@@ -6,9 +6,17 @@ import Security
 
 /// No AppleSMC connection is created by this suite.
 private final class FakeFans: FanDriver {
-    var modes = [0, 0]
-    var targets = [3500, 3700]
-    var measured = [3500, 3700]
+    let layout: FanLayout
+    var modes: [Int]
+    var targets: [Int]
+    var measured: [Int]
+    var maxRPM = 7826.0
+    init(_ layout: FanLayout = .dual) {
+        self.layout = layout
+        modes = layout.indices.map { _ in 0 }
+        targets = layout.indices.map { 3500 + 200 * $0 }
+        measured = targets
+    }
     var heat: Double? = 60
     var pressure: ProcessInfo.ThermalState = .nominal
     var failMode: Int?
@@ -19,12 +27,14 @@ private final class FakeFans: FanDriver {
     var mutations = 0
     var limitsChanged = false
     var fullReads = 0
-    func bothStoppedInAutomaticMode() throws -> Bool { measured == [0, 0] && modes == [0, 0] }
+    func allStoppedInAutomaticMode() throws -> Bool {
+        measured.allSatisfy { $0 == 0 } && modes.allSatisfy { $0 == 0 }
+    }
     func read() throws -> FanSample {
         fullReads += 1
-        let fans = (0...1).map { i in
+        let fans = measured.indices.map { i in
             FanReading(index: i, rpm: Double(measured[i]), minRPM: limitsChanged ? 2400 : 2317,
-                       maxRPM: 7826, targetRPM: Double(targets[i]))
+                       maxRPM: maxRPM, targetRPM: Double(targets[i]))
         }
         return FanSample(fans: fans, modes: modes, hottest: heat, pressure: pressure)
     }
@@ -50,6 +60,76 @@ struct FanControlTests {
         var plan = FanPlan()
         plan.mode = mode; plan.fixedRPM = rpm
         return FanGovernor(plan: plan, driver: fans)
+    }
+
+    @Test func exactModelAndFanCountMustAgree() throws {
+        #expect(FanLayout(rawValue: "Mac18,1") == .single)
+        #expect(FanLayout(rawValue: "Mac17,9") == .dual)
+        #expect(FanLayout(rawValue: "Mac18,10") == nil)
+        #expect(FanLayout(rawValue: "unknown") == nil)
+        try FanLayout.single.checkCount(1)
+        try FanLayout.dual.checkCount(2)
+        #expect(throws: FanFailure.unsupported) { try FanLayout.single.checkCount(2) }
+        #expect(throws: FanFailure.unsupported) { try FanLayout.dual.checkCount(1) }
+        #expect(throws: FanFailure.unsupported) { try FanLayout.single.checkCount(0) }
+    }
+
+    @Test func singleFanBoostWaitsAndUsesDeviceLimit() throws {
+        let hw = FakeFans(.single)
+        hw.maxRPM = 7300; hw.measured = [0]; hw.targets = [0]
+        let control = make(hw, mode: .boost)
+        try control.step()
+        #expect(hw.mutations == 0 && !control.manual)
+        hw.measured = [3000]; hw.targets = [3200]
+        try control.step()
+        #expect(hw.modes == [1] && hw.targets == [4000])
+        hw.heat = 98
+        try control.step()
+        #expect(hw.targets == [7300] && hw.mutations == 3)
+        hw.pressure = .critical
+        try control.step()
+        #expect(control.cooling && hw.modes == [0])
+    }
+
+    @Test func singleFanFixedAndExplicitRestoreNeverAddressSecondFan() throws {
+        let hw = FakeFans(.single)
+        let control = make(hw, rpm: 4500)
+        try control.step()
+        #expect(hw.targets == [4500] && hw.modes == [1])
+        try control.restore()
+        #expect(hw.modes == [0])
+        hw.modes = [1]
+        try control.restore(all: true)
+        #expect(hw.modes == [0] && hw.mutations == 4)
+        hw.failWrite = 0
+        #expect(throws: FanFailure.write) { try control.step() }
+        #expect(hw.modes == [0] && !control.manual)
+    }
+
+    @Test func missingOrExtraFanIsNotAChangeOfLayout() throws {
+        for layout in [FanLayout.single, .dual] {
+            let hw = FakeFans(layout)
+            hw.measured = layout == .single ? [3000, 4000] : [3000]
+            hw.targets = hw.measured
+            hw.modes = hw.measured.map { _ in 0 }
+            #expect(throws: FanFailure.unsupported) { try make(hw).step() }
+            #expect(hw.mutations == 0)
+        }
+        let hw = FakeFans(.dual)
+        let control = make(hw)
+        try control.step()
+        hw.measured = [3200]
+        #expect(throws: FanFailure.unsupported) { try control.step() }
+        #expect(hw.modes == [0, 0])
+    }
+
+    @Test func singleFanRejectsMissingThermalDataOrInvalidMode() throws {
+        let hw = FakeFans(.single)
+        hw.heat = nil
+        #expect(throws: FanFailure.sensor) { try make(hw).step() }
+        hw.heat = 65; hw.modes = [2]
+        #expect(throws: FanFailure.unsupported) { try make(hw).step() }
+        #expect(hw.mutations == 0)
     }
 
     @Test func noTakeoverForInvalidOperation() throws {
@@ -446,17 +526,18 @@ struct FanControlTests {
 
 @Suite("风扇授权会话（隔离通道）")
 struct FanLeaseTests {
-    private func run(_ send: (Int32) -> Void, mode: FanPlan.Mode = .fixed, stopped: Bool = false, critical: Bool = false) throws -> (String, [Int], Int) {
+    private func run(_ send: (Int32) -> Void, mode: FanPlan.Mode = .fixed, layout: FanLayout = .dual,
+                     stopped: Bool = false, critical: Bool = false) throws -> (String, [Int], Int) {
         var pair = [Int32](repeating: -1, count: 2)
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
         let app = pair[0], helper = pair[1]
         defer { close(helper) }
         try #require(FanChannel.configure(helper))
         var plan = FanPlan(); plan.mode = mode
-        let hw = FakeFans()
-        if stopped { hw.measured = [0, 0] }
+        let hw = FakeFans(layout)
+        if stopped { hw.measured = layout.indices.map { _ in 0 } }
         if critical { hw.pressure = .critical }
-        if mode == .automatic { hw.modes = [1, 1] }
+        if mode == .automatic { hw.modes = layout.indices.map { _ in 1 } }
         send(app)
         defer { close(app) }
         let outcome = try FanLease.run(request: FanRequest(plan: plan), driver: hw, fd: helper)
@@ -473,15 +554,16 @@ struct FanLeaseTests {
         #expect(result == "stopped" && modes == [0, 0] && writes == 6)
     }
 
-    @Test func disconnectAfterSuccessfulTakeover() throws {
-        let (outcome, modes, writes) = try run { fd in
+    @Test(arguments: [FanLayout.single, .dual])
+    func disconnectAfterSuccessfulTakeover(layout: FanLayout) throws {
+        let (outcome, modes, writes) = try run({ fd in
             DispatchQueue.global().async {
                 guard (try? FanChannel.read(fd)) == FanChannel.ready else { return }
                 _ = FanChannel.send(FanChannel.pulse, to: fd)
                 if (try? FanChannel.read(fd)) == FanChannel.manual { shutdown(fd, SHUT_RDWR) }
             }
-        }
-        #expect(outcome == "stopped" && modes == [0, 0] && writes == 6)
+        }, layout: layout)
+        #expect(outcome == "stopped" && modes == layout.indices.map { _ in 0 } && writes == 3 * layout.indices.count)
     }
 
     @Test func waitingLeaseNeverForcesStartup() throws {

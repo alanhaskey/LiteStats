@@ -171,6 +171,7 @@ final class Localization {
         "fan.status.authorization": Entry(zh: "服务不可用，请检查系统后台项目。", en: "Service unavailable. Check background items."),
         "fan.status.integrity": Entry(zh: "辅助程序不匹配，请使用完整应用。", en: "Use a matching packaged app."),
         "fan.status.invalid": Entry(zh: "请求无效或连接中断", en: "Invalid request or lost connection"),
+        "fan.status.unavailable": Entry(zh: "风扇或温度数据不完整", en: "Missing fan or temperature data"),
         "fan.status.unsupported": Entry(zh: "该机型暂不支持调速", en: "Fan control unavailable on this Mac"),
         "fan.status.occupied": Entry(zh: "其他程序正在控制风扇", en: "Another app is controlling the fans"),
         "fan.status.overheat": Entry(zh: "温度保护已触发，手动控制已停止", en: "Thermal protection stopped manual control"),

@@ -89,8 +89,13 @@ private func serve() -> Never {
 }
 
 if CommandLine.arguments.dropFirst() == ["--probe"] {
+    print("Read-only: model=\(FanCompatibility.model)")
     do {
-        let sample = try Hardware().read()
-        print("Read-only: fans=\(sample.fans.count) modes=\(sample.modes) fresh-temperature=\(sample.hottest != nil)")
-    } catch { print(error); exit(1) }
+        let reader = try FanHardwareReader()
+        let sample = try reader.probe()
+        print("fans=\(sample.fans.count) modes=\(sample.modes) limits=\(reader.limits) fresh-temperature=true")
+    } catch {
+        print(error, FanHardwareReader.diagnostics())
+        exit(1)
+    }
 } else { serve() }

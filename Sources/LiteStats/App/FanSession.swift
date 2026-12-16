@@ -201,7 +201,17 @@ final class FanSession {
         status = "authorizing"
         pending = request
         Task { [self] in
-            let result = await Task.detached(priority: .userInitiated) { FanAuthorization.configure(remove: remove) }.value
+            let result = await Task.detached(priority: .userInitiated) {
+                // 先用普通用户权限检查读数；不对缺键、布局不符的机器索取安装权限。
+                if !remove, request?.plan.mode != .automatic {
+                    do {
+                        let sample = try FanHardwareReader().probe()
+                        guard sample.modes.allSatisfy({ $0 == 0 }) else { return "occupied" }
+                    } catch FanFailure.unsupported { return "unsupported" }
+                    catch { return "unavailable" }
+                }
+                return FanAuthorization.configure(remove: remove)
+            }.value
             installed = FanAuthorization.installed
             hasService = FileManager.default.fileExists(atPath: FanAuthorization.job.path)
             let next = pending
@@ -211,7 +221,7 @@ final class FanSession {
                 status = "idle"
                 if let next { begin(next) }
             case "removed": status = "idle"
-            case "cancelled", "integrity": status = result
+            case "cancelled", "integrity", "unsupported", "occupied", "unavailable": status = result
             default: status = "authorization"
             }
         }

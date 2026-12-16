@@ -70,7 +70,7 @@ struct FanPlanView: View {
                     Button(L("fan.remove"), role: .destructive) { removing = false; session.removeService() }
                 }.font(.system(size: 11))
             } else {
-                actions(request, enabled: fans.count == 2 && cpu != nil && range != nil, progress: progress(fans))
+                actions(request, enabled: FanCompatibility.layout?.matches(fans) == true && cpu != nil && range != nil, progress: progress(fans))
             }
         }
         .font(.system(size: 12)).controlSize(.small)
@@ -130,6 +130,8 @@ struct FanPlanView: View {
                 Text(L("fan.status.unsupported")).foregroundStyle(.secondary)
             } else if !["idle", "manual", "automatic", "stopped"].contains(session.status) {
                 Text(L("fan.status." + session.status)).foregroundStyle(.secondary)
+            } else if !enabled && session.active == nil {
+                Text(L("fan.status.unavailable")).foregroundStyle(.secondary)
             } else if let progress {
                 Text(L(progress)).foregroundStyle(.teal)
             }
