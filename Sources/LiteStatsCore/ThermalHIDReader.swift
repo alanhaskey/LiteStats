@@ -286,7 +286,7 @@ package final class FanThermometer {
             return (group == .cpu || group == .gpu) && ThermalClassifier.isValid(reading.celsius)
         }
         let names = Set(chip.map(\.name))
-        guard names.contains(where: { $0.hasPrefix("PMU tdie") }), required.isSubset(of: names),
+        guard names.contains(where: ThermalClassifier.isChipTemperature), required.isSubset(of: names),
               let peak = chip.map(\.celsius).max() else { throw FanFailure.sensor }
         required.formUnion(names)
         return peak

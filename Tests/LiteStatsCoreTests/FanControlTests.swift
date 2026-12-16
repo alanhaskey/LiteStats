@@ -63,15 +63,36 @@ struct FanControlTests {
     }
 
     @Test func exactModelAndFanCountMustAgree() throws {
-        #expect(FanLayout(rawValue: "Mac18,1") == .single)
-        #expect(FanLayout(rawValue: "Mac17,9") == .dual)
-        #expect(FanLayout(rawValue: "Mac18,10") == nil)
-        #expect(FanLayout(rawValue: "unknown") == nil)
+        #expect(FanLayout(model: "Mac18,1") == .single)
+        #expect(FanLayout(model: "Mac17,9") == .dual)
+        #expect(FanLayout(model: "Mac18,10") == nil)
+        #expect(FanLayout(model: "unknown") == nil)
         try FanLayout.single.checkCount(1)
         try FanLayout.dual.checkCount(2)
         #expect(throws: FanFailure.unsupported) { try FanLayout.single.checkCount(2) }
         #expect(throws: FanFailure.unsupported) { try FanLayout.dual.checkCount(1) }
         #expect(throws: FanFailure.unsupported) { try FanLayout.single.checkCount(0) }
+    }
+
+    @Test func appleSiliconProfilesRequireConsistentModeKeys() throws {
+        for id in ["MacBookPro17,1", "Mac14,7", "Mac15,3", "Mac16,1", "Mac17,2", "Mac18,1"] {
+            #expect(FanLayout(model: id) == .single)
+        }
+        for id in ["MacBookPro18,3", "Mac14,10", "Mac15,6", "Mac16,5", "Mac17,7", "Mac17,12"] {
+            #expect(FanLayout(model: id) == .dual)
+        }
+        for id in ["MacBookAir10,1", "MacBookPro16,1", "Mac14,2", "Mac16,10", "Mac17,1"] {
+            #expect(FanLayout(model: id) == nil)
+        }
+        #expect(try FanLayout.single.modeKeys { $0 == "F0Md" } == ["F0Md"])
+        #expect(try FanLayout.dual.modeKeys { $0.hasSuffix("md") } == ["F0md", "F1md"])
+        for keys in [["F0md"], ["F0Md", "F1md"], ["F0md", "F0Md", "F1md"]] {
+            #expect(throws: FanFailure.unsupported) { try FanLayout.dual.modeKeys(hasKey: keys.contains) }
+        }
+        for name in ["pACC MTR Temp Sensor0", "eACC MTR Temp Sensor2", "PMU tdie3"] {
+            #expect(ThermalClassifier.group(for: name) == .cpu && ThermalClassifier.isChipTemperature(name))
+        }
+        #expect(!ThermalClassifier.isChipTemperature("PMU tdev2"))
     }
 
     @Test func singleFanBoostWaitsAndUsesDeviceLimit() throws {

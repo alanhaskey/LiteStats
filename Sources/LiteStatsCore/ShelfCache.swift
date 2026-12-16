@@ -23,6 +23,13 @@ package struct ShelfCache: Sendable {
 
     private func folder(_ id: UUID) -> URL { base.appendingPathComponent(id.uuidString, isDirectory: true) }
 
+    package func createFolder(_ id: UUID) throws -> URL {
+        let url = folder(id)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        return url
+    }
+
     package func snapshot(_ url: URL, id: UUID, cloneOnly: Bool = false) throws -> URL? {
         guard Self.isTransient(url) else { return nil }
         let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])

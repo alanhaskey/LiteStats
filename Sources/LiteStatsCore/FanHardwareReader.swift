@@ -2,9 +2,35 @@ import Darwin
 import Foundation
 
 /// 机型决定允许访问的风扇，不能把双扇漏读误判为单扇。布局不接受客户端传参。
-package enum FanLayout: String, Sendable {
-    case single = "Mac18,1"
-    case dual = "Mac17,9"
+package enum FanLayout: Sendable {
+    case single, dual
+
+    // 只匹配明确的 MacBook Pro 标识符；Air、Intel、台式机及未知型号不尝试写入。
+    init?(model: String) {
+        switch model {
+        case "MacBookPro17,1", "Mac14,7", "Mac15,3", "Mac16,1", "Mac17,2", "Mac18,1":
+            self = .single
+        case "MacBookPro18,1", "MacBookPro18,2", "MacBookPro18,3", "MacBookPro18,4",
+             "Mac14,5", "Mac14,6", "Mac14,9", "Mac14,10",
+             "Mac15,6", "Mac15,7", "Mac15,8", "Mac15,9", "Mac15,10", "Mac15,11",
+             "Mac16,5", "Mac16,6", "Mac16,7", "Mac16,8",
+             "Mac17,6", "Mac17,7", "Mac17,8", "Mac17,9",
+             "Mac17,10", "Mac17,11", "Mac17,12", "Mac17,13":
+            self = .dual
+        default: return nil
+        }
+    }
+
+    // 不同代际模式键大小写不同；只在整套布局一致且无歧义时使用。
+    func modeKeys(hasKey: (String) -> Bool) throws -> [String] {
+        let keys = try indices.map { index in
+            let found = ["F\(index)md", "F\(index)Md"].filter(hasKey)
+            guard found.count == 1 else { throw FanFailure.unsupported }
+            return found[0]
+        }
+        guard Set(keys.map { $0.suffix(2) }).count == 1 else { throw FanFailure.unsupported }
+        return keys
+    }
 
     package var indices: Range<Int> {
         switch self {
@@ -29,7 +55,7 @@ package enum FanCompatibility {
         guard sysctlbyname("hw.model", &model, &count, nil, 0) == 0 else { return "unknown" }
         return String(decoding: model.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }()
-    package static let layout = FanLayout(rawValue: model)
+    package static let layout = FanLayout(model: model)
     package static var supported: Bool { layout != nil }
 }
 
@@ -38,6 +64,7 @@ package final class FanHardwareReader {
     private let smc: SMCReader
     private let thermal = FanThermometer()
     package let layout: FanLayout
+    package let modeKeys: [String]
     package private(set) var limits: [ClosedRange<Double>] = []
 
     package init(smc: SMCReader = SMCReader()) throws {
@@ -47,6 +74,7 @@ package final class FanHardwareReader {
         self.smc = smc
         self.layout = layout
         try layout.checkCount(smc.checkedFanNumber("FNum", type: "ui8", size: 1))
+        modeKeys = try layout.modeKeys { smc.value($0) != nil }
         for i in layout.indices {
             _ = try mode(i)
             let low = try number(i, "Mn"), high = try number(i, "Mx")
@@ -61,7 +89,7 @@ package final class FanHardwareReader {
 
     package func mode(_ index: Int) throws -> Int {
         guard layout.indices.contains(index) else { throw FanFailure.invalid }
-        let mode = try smc.checkedFanNumber("F\(index)md", type: "ui8", size: 1)
+        let mode = try smc.checkedFanNumber(modeKeys[index], type: "ui8", size: 1)
         guard mode == 0 || mode == 1 else { throw FanFailure.unsupported }
         return Int(mode)
     }
@@ -90,7 +118,7 @@ package final class FanHardwareReader {
         guard MemoryLayout<SMCKeyData>.stride == SMCKeyData.layoutStride,
               smc.ensureOpen(tick: 0) else { return "SMC unavailable" }
         let keys = ["FNum"] + layout.indices.flatMap { i in
-            ["md", "Mn", "Mx", "Ac", "Tg"].map { "F\(i)\($0)" }
+            ["md", "Md", "Mn", "Mx", "Ac", "Tg"].map { "F\(i)\($0)" }
         }
         let fields = keys.map { key in
             guard let value = smc.value(key) else { return "\(key)=unavailable" }

@@ -57,12 +57,17 @@ final class PanelContainerView: NSView {
     var onExit: (() -> Void)?
     var onFiles: (([URL]) -> Bool)?
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard sender.draggingSource == nil, sender.draggingSourceOperationMask.contains(.copy),
-              sender.draggingPasteboard.types?.contains(.fileURL) == true, onEnter?() == true else { return [] }
-        return .copy
+        draggingUpdated(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSource == nil, FileApproach.hasFiles(sender.draggingPasteboard) else { return [] }
+        let mask = sender.draggingSourceOperationMask
+        let operation: NSDragOperation = mask.contains(.copy) ? .copy : (mask.contains(.generic) ? .generic : [])
+        guard !operation.isEmpty, onEnter?() == true else { return [] }
+        return operation
     }
     override func draggingExited(_ sender: NSDraggingInfo?) { onExit?() }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { sender.draggingSource == nil }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !draggingUpdated(sender).isEmpty }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard sender.draggingSource == nil else { return false }
         return onFiles?(Workspace.fileURLs(sender.draggingPasteboard)) == true

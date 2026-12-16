@@ -645,6 +645,69 @@ enum SelfTest {
         } catch { check("模拟截图事件", false, String(describing: error)) }
     }
 
+    private static func verifyBatchExport(root: URL, board: NSPasteboard, defaults: UserDefaults) {
+        let fm = FileManager.default
+        let path = root.appendingPathComponent("Downloads")
+        let storage = root.appendingPathComponent("BatchStore")
+        let shelf = Workspace(directory: storage, defaults: defaults, pasteboard: board)
+        defer { shelf.remove(Set(shelf.files.map(\.id))); board.clearContents() }
+        do {
+            try fm.createDirectory(at: path.appendingPathComponent("other"), withIntermediateDirectories: true)
+            let files = ["文稿 1.txt", "@Video #2.mov", "other/文稿 1.txt"].map { path.appendingPathComponent($0) }
+            for (i, file) in files.enumerated() { try Data([UInt8(i)]).write(to: file) }
+            let refs = try files.map(ShelfFile.init)
+            let selection = ShelfSelection.all
+            let plain = try DragExport(files: selection.resolve(in: refs))
+            defer { plain.finish(accepted: false) }
+            board.clearContents()
+            let written = board.writeObjects(plain.urls as [NSURL])
+            let incoming = Workspace.fileURLs(board)
+            check("三文件拖出清单逐项可读，中文、空格、#、同名不覆盖", written && plain.matches(incoming)
+                  && incoming.count == 3 && Set(incoming.map(\.lastPathComponent)).count == 3
+                  && incoming.enumerated().allSatisfy { (try? Data(contentsOf: $0.element)) == Data([UInt8($0.offset)]) })
+            check("拖放板缺一项不能按完整批次清除", !plain.matches(Array(incoming.dropFirst())))
+            check("实时全部拖出包含第三项", shelf.stage(Array(files.prefix(2))) && shelf.stage([files[2]])
+                  && selection.resolve(in: shelf.files).count == 3)
+            let chosen = Set(shelf.files.suffix(2).map(\.id))
+            check("所选和单行独立于全部拖出", ShelfSelection.selected(chosen).resolve(in: shelf.files).count == 2
+                  && ShelfSelection.row(refs[0].id).resolve(in: refs).count == 1)
+            let sub = path.appendingPathComponent("folder")
+            try fm.createDirectory(at: sub, withIntermediateDirectories: false)
+            try Data([9]).write(to: sub.appendingPathComponent("nested.txt"))
+            let archive = try DragExport(files: shelf.files + [ShelfFile(sub)], archive: true)
+            defer { archive.finish(accepted: false) }
+            board.clearContents(); board.writeObjects(archive.urls as [NSURL])
+            let output = Workspace.fileURLs(board)
+            guard output.count == 1, let url = output.first, url.pathExtension == "zip" else {
+                check("只拖出一份 ZIP", false); return
+            }
+            let unpacked = root.appendingPathComponent("Unpacked")
+            try fm.createDirectory(at: unpacked, withIntermediateDirectories: false)
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            task.arguments = ["-x", "-k", url.path, unpacked.path]
+            try task.run(); task.waitUntilExit()
+            let names = ["文稿 1.txt", "@Video #2.mov", "文稿 1 (2).txt", "folder/nested.txt"]
+            check("ZIP 可独立解压，三个文件和子目录内容完整", task.terminationStatus == 0 && zip(names, [0, 1, 2, 9]).allSatisfy {
+                (try? Data(contentsOf: unpacked.appendingPathComponent($0.0))) == Data([UInt8($0.1)])
+            })
+            archive.finish(accepted: false)
+            check("取消打包拖出只清理 ZIP，保留列表和原文件", !fm.fileExists(atPath: url.path) && shelf.files.count == 3 && files.allSatisfy { fm.fileExists(atPath: $0.path) })
+            let broken = NSPasteboardItem(); broken.setString("invalid", forType: .fileURL)
+            board.clearContents(); board.writeObjects([files[0] as NSURL, broken, files[2] as NSURL])
+            check("部分文件 URL 失效时不接受残缺的列表", Workspace.fileURLs(board).isEmpty)
+            try fm.removeItem(at: files[1])
+            check("缺一文件时整批拒绝导出和打包", (try? DragExport(files: refs)) == nil && (try? DragExport(files: refs, archive: true)) == nil)
+        } catch { check("批量拖出与 ZIP 验证", false, String(describing: error)) }
+        var approach = FileApproach()
+        approach.finish(count: 2)
+        check("旧拖放板不会激活，类型晚到可重试", !approach.recognize(count: 2, hasFiles: true)
+              && !approach.recognize(count: 3, hasFiles: false) && approach.recognize(count: 3, hasFiles: true))
+        check("重复靠近仍能识别同一次拖放", approach.recognize(count: 3, hasFiles: false))
+        approach.finish(count: 3)
+        check("下一次文件拖放可重新触发", !approach.recognize(count: 3, hasFiles: true) && approach.recognize(count: 4, hasFiles: true))
+    }
+
     /// 所有剪贴板断言只使用进程专用的粘贴板与临时目录，不触碰系统复制内容。
     private static func verifyWorkspace(layout: PanelLayout, service: MonitorService) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LiteStats-\(UUID().uuidString)")
@@ -658,6 +721,7 @@ enum SelfTest {
         }
         let workspace = Workspace(directory: root.appendingPathComponent("Local"), defaults: defaults, pasteboard: board)
         defer { workspace.stopTimer() }
+        verifyBatchExport(root: root, board: board, defaults: defaults)
         let examples = root.appendingPathComponent("Travel")
         let note = examples.appendingPathComponent("Travel Notes.txt")
         let folder = examples.appendingPathComponent("Photos")

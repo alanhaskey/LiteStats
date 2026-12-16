@@ -71,8 +71,10 @@ final class NotchPanelController {
     private var rightMetric: IndicatorMetric = .none
 
     private let dropHint = DropHint()
-    private var dragCount: Int?
-    private var mouseWasDown = false
+    private var dragState = FileApproach()
+    private var dragMonitor: Any?
+    private var dragTimer: Timer?
+    private var lastDragMotion: TimeInterval = -.infinity
     private var beforeDrag: PanelPresentation.Page?
     private var pollTimer: Timer?
     private var dwell = HoverDwell()
@@ -119,8 +121,8 @@ final class NotchPanelController {
             if page != .clipboard { self?.panel.makeFirstResponder(nil) }
         }
         if workspace != nil {
-            dragCount = NSPasteboard(name: .drag).changeCount
-            container.registerForDraggedTypes([.fileURL])
+            if NSEvent.pressedMouseButtons & 1 == 0 { dragState.finish(count: NSPasteboard(name: .drag).changeCount) }
+            container.registerForDraggedTypes(FileApproach.types)
             container.onEnter = { [weak self] in self?.receiveDrag() ?? false }
             container.onExit = { [weak self] in self?.endApproach() }
             container.onFiles = { [weak self] urls in
@@ -139,10 +141,25 @@ final class NotchPanelController {
         panel.setFrame(layout.collapsedFrame, display: true)
         panel.orderFrontRegardless()
         startPolling()
+        // 不监听键盘。只在外部开始拖动时加速检测；无事件权限时原有轮询仍工作。
+        if presentation.workspace != nil, dragMonitor == nil {
+            dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+                guard let self, self.hoverEnabled, self.presentation.workspace?.shelfEnabled == true else { return }
+                if event.type == .leftMouseUp {
+                    if (self.dragTimer != nil || self.presentation.receiving) && NSEvent.pressedMouseButtons & 1 == 0 {
+                        self.finishDragTracking()
+                    }
+                } else {
+                    self.lastDragMotion = ProcessInfo.processInfo.systemUptime
+                    if self.dragTimer == nil { _ = self.pollDrag(NSEvent.mouseLocation) }
+                }
+            }
+        }
     }
 
     func stop() {
-        dropHint.hide()
+        if let dragMonitor { NSEvent.removeMonitor(dragMonitor); self.dragMonitor = nil }
+        finishDragTracking()
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
         dwell = HoverDwell()
         cancelPendingCollapse()
@@ -173,7 +190,8 @@ final class NotchPanelController {
         guard let workspace = presentation.workspace, workspace.shelfEnabled, workspace.available, !workspace.exporting else { return false }
         dropHint.hide()
         cancelPendingCollapse()
-        if !presentation.receiving { beforeDrag = presentation.page }
+        if presentation.receiving { return true }
+        beforeDrag = presentation.page
         presentation.receiving = true
         presentation.page = .shelf
         if state == .collapsed { apply(state: .expanded, animated: true) }
@@ -189,26 +207,47 @@ final class NotchPanelController {
         beforeDrag = nil
     }
 
+    private func finishDragTracking() {
+        dragTimer?.invalidate()
+        dragTimer = nil
+        lastDragMotion = -.infinity
+        dragState.finish(count: NSPasteboard(name: .drag).changeCount)
+        endApproach()
+    }
+
     private func pollDrag(_ mouse: CGPoint) -> Bool {
         guard let workspace = presentation.workspace else { return false }
-        if workspace.exporting { cancelPendingCollapse(); return true }
-        guard workspace.shelfEnabled else { endApproach(); return false }
-        guard NSEvent.pressedMouseButtons & 1 != 0 else {
-            if mouseWasDown {
-                dragCount = NSPasteboard(name: .drag).changeCount
-                mouseWasDown = false
-                endApproach()
-            }
+        if workspace.exporting {
+            if dragTimer != nil || presentation.receiving { finishDragTracking() }
+            cancelPendingCollapse()
+            return true
+        }
+        // 触控板拖移时按键位可能短暂清零，不能在同一拖放途中把当前板标记为已结束。
+        let dragging = NSEvent.pressedMouseButtons & 1 != 0 || ProcessInfo.processInfo.systemUptime - lastDragMotion < 0.15
+        guard workspace.shelfEnabled, dragging else {
+            if dragTimer != nil || presentation.receiving { finishDragTracking() }
             return false
         }
-        mouseWasDown = true
+        if dragTimer == nil {
+            let timer = Timer(timeInterval: 1.0 / 40, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.hoverEnabled else { return }
+                    _ = self.pollDrag(NSEvent.mouseLocation)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            dragTimer = timer
+        }
         dwell = HoverDwell()
         if presentation.receiving && layout.keepsExpanded(point: mouse) { return true }
         if presentation.receiving { endApproach() }
         let phase = FileApproach.phase(at: mouse, layout: layout)
         guard phase != .far else { dropHint.hide(); return false }
         let board = NSPasteboard(name: .drag)
-        guard board.changeCount != dragCount, board.types?.contains(.fileURL) == true else { return false }
+        let count = board.changeCount
+        guard count != workspace.lastExportCount, dragState.recognize(count: count, hasFiles: FileApproach.hasFiles(board)) else {
+            dropHint.hide(); return false
+        }
         if phase == .receive { return receiveDrag() }
         if state == .collapsed { dropHint.show(layout) }
         return false
@@ -241,7 +280,7 @@ final class NotchPanelController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pendingCollapse = nil
-                guard !self.presentation.isPinned,
+                guard !self.presentation.isPinned, self.presentation.workspace?.exporting != true,
                       !self.layout.keepsExpanded(point: NSEvent.mouseLocation) else { return }
                 self.apply(state: .collapsed, animated: true)
             }
@@ -375,6 +414,7 @@ final class NotchPanelController {
         } else {
             pollTimer?.invalidate()
             pollTimer = nil
+            finishDragTracking()
             dwell = HoverDwell()
             cancelPendingCollapse()
         }

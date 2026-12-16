@@ -32,7 +32,7 @@ final class Hardware: FanDriver {
         var command = SMCKeyData()
         command.data8 = 6
         if let mode {
-            command.key = SMCReader.fourCC("F\(index)md")
+            command.key = SMCReader.fourCC(reader.modeKeys[index])
             command.dataSize = 1
             command.bytes.0 = mode
         } else if let rpm {

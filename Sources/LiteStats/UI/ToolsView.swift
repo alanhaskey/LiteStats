@@ -74,7 +74,7 @@ struct ShelfView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.teal.opacity(receiving ? 1 : 0.4),
                                                                       style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
             } else {
-                let batch = selected.isEmpty ? workspace.files : workspace.files.filter { selected.contains($0.id) }
+                let selection: ShelfSelection = selected.isEmpty ? .all : .selected(selected)
                 HStack {
                     Text(L("tools.files", workspace.files.count)).foregroundStyle(.secondary)
                     Spacer()
@@ -82,9 +82,14 @@ struct ShelfView: View {
                         Image(systemName: "arrow.up.forward.square")
                         Text(L(selected.isEmpty ? "tools.dragAll" : "tools.dragSelected"))
                     }.foregroundStyle(Color.teal).padding(.horizontal, 6).frame(height: 23)
-                        .overlay(ExportHandle(workspace: workspace, files: batch))
+                        .overlay(ExportHandle(workspace: workspace, selection: selection))
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.zipper")
+                        Text(L(workspace.packaging ? "tools.zipping" : "tools.dragZip"))
+                    }.foregroundStyle(Color.teal).padding(.horizontal, 4).frame(height: 23)
+                        .overlay(ExportHandle(workspace: workspace, selection: selection, archive: true))
                     Button(L(selected.isEmpty ? "tools.clear" : "tools.remove")) {
-                        workspace.remove(Set(batch.map(\.id)))
+                        workspace.remove(Set(selection.resolve(in: workspace.files).map(\.id)))
                     }.foregroundStyle(Color.red)
                 }.font(.system(size: 11))
                 ScrollView {
@@ -105,7 +110,7 @@ struct ShelfView: View {
                                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                     }
                                     Spacer(minLength: 0)
-                                }.overlay(ExportHandle(workspace: workspace, files: chosen ? batch : [file]))
+                                }.overlay(ExportHandle(workspace: workspace, selection: chosen ? selection : .row(file.id)))
                                     .help(url == nil ? L("tools.missing") : file.path)
                                 Button { if let source = file.originalURL() ?? url { NSWorkspace.shared.activateFileViewerSelecting([source]) } } label: {
                                     Image(systemName: "magnifyingglass")

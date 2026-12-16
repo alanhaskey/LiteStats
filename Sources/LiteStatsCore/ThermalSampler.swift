@@ -21,11 +21,15 @@ enum ThermalClassifier {
         celsius.isFinite && celsius > 0 && celsius <= 125
     }
 
+    static func isChipTemperature(_ name: String) -> Bool {
+        name.hasPrefix("PMU tdie") || name.hasPrefix("pACC MTR Temp") || name.hasPrefix("eACC MTR Temp")
+    }
+
     /// 按传感器名分组。规则按顺序匹配（先 GPU，再 SoC，再存储，再电池，剩下 other）。
     static func group(for name: String) -> ThermalGroup {
         let lower = name.lowercased()
         if lower.contains("gpu") { return .gpu }                       // 本机没有，永远为空
-        if name.hasPrefix("PMU tdie") || name.hasPrefix("PMU tcal") { return .cpu }
+        if isChipTemperature(name) || name.hasPrefix("PMU tcal") { return .cpu }
         // 未接槽位：读数必是 -9200 级垃圾（已被 isValid 过滤），归类 other 只是兜底。
         if name.hasPrefix("PMU tdev") { return .other }
         if name.hasPrefix("PMU t") { return .cpu }                     // 其它 PMU 温标当作 SoC
