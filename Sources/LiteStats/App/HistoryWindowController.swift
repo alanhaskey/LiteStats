@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor @Observable
 final class EventUpdates {
     private(set) var revision = 0
+    var reportRevision = 0
     private var lastUpdate: Date?
 
     func sample(active: Bool, now: Date) {
@@ -20,19 +21,36 @@ final class EventUpdates {
     }
 }
 
+/// 只在历史窗口内保留 ⌘R，不需要隐藏按钮或全局按键监听。
+private final class HistoryWindow: NSWindow {
+    let updates = EventUpdates()
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "r" {
+            updates.reportRevision &+= 1
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 /// 历史统计窗口。和设置窗口一样：只在打开时存在，关闭即释放 SwiftUI 图。
 @MainActor
 final class HistoryWindowController: NSWindowController, NSWindowDelegate {
     var onClose: (() -> Void)?
-    let eventUpdates = EventUpdates()
+    let eventUpdates: EventUpdates
 
     init(store: HistoryStore, initialSelection: HistorySelection = .today, showEvents: Bool = false) {
-        let window = NSWindow(
+        let window = HistoryWindow(
             contentRect: NSRect(origin: .zero, size: HistoryView.size),
-            styleMask: [.titled, .closable, .miniaturizable],   // 固定尺寸，不允许拖拽调整
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
             backing: .buffered,
             defer: false)
+        eventUpdates = window.updates
         window.title = "LiteStats · " + L("history.title")
+        WindowLayout.configure(window)
+        window.minSize = NSSize(width: 820, height: 564)
         window.isReleasedWhenClosed = false
         window.center()
         super.init(window: window)

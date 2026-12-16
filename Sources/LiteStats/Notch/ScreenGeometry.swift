@@ -125,6 +125,7 @@ struct PanelLayout: Equatable {
     var collapsedFlank: CGFloat = 26
     /// 刘海两侧黑耳的**统一长度**（pt）。两侧等长、与显示内容无关，内容在其中居中。
     var earWidth: CGFloat = 88
+    var earHeightAdjustment = 0
     /// 该侧是否有指示条（没有就完全不画黑耳，折叠/展开都不额外露耳朵）
     var leftEarActive = false
     var rightEarActive = false
@@ -200,13 +201,21 @@ struct PanelLayout: Equatable {
     /// 所以展开态的岛颈不带任何多余的黑耳 —— 展开后只剩"刘海 + 下方面板"。
     var tabRect: CGRect { notchRect }
 
-    /// 系统报告的缺口比菜单栏短 1pt 时，2× 屏底部会露出两行像素。
-    /// 只补齐带内实际存在的空隙，最多两物理像素；不改变圆槽或窗口大小。
-    var indicatorHeight: CGFloat {
-        let scale = max(geometry.backingScale, 1)
-        let notchPixels = (geometry.notchRect.height * scale).rounded()
-        return min(bandHeight, (notchPixels + 2) / scale)
+    /// 先确定本屏自动高度，再以物理像素微调。上限随菜单栏空间收窄，避免无效档位。
+    static let earAdjustmentRange = -4...4
+    private var pixelScale: CGFloat { max(geometry.backingScale, 1) }
+    private var bandPixels: Int { Int((bandHeight * pixelScale).rounded(.down)) }
+    var automaticEarPixels: Int {
+        min(bandPixels, Int((geometry.notchRect.height * pixelScale).rounded()) + 1)
     }
+    var earPixelRange: ClosedRange<Int> {
+        let range = Self.earAdjustmentRange
+        return max(1, automaticEarPixels + range.lowerBound)...min(bandPixels, automaticEarPixels + range.upperBound)
+    }
+    var earPixels: Int {
+        min(earPixelRange.upperBound, max(earPixelRange.lowerBound, automaticEarPixels + earHeightAdjustment))
+    }
+    var indicatorHeight: CGFloat { usesSlot ? slotHeight : CGFloat(earPixels) / pixelScale }
 
     /// 缺口底部圆角半径。物理刘海的真实半径系统读不到，按机型取经验值 10pt。
     var notchCornerRadius: CGFloat { 10 }
@@ -224,14 +233,14 @@ struct PanelLayout: Equatable {
         let notch = geometry.notchRect
         let frame = collapsedFrame
         let notchLeft = notch.minX - frame.minX
-        return CGRect(x: 0, y: 0, width: max(0, notchLeft), height: frame.height)
+        return CGRect(x: 0, y: frame.height - indicatorHeight, width: max(0, notchLeft), height: indicatorHeight)
     }
 
     var collapsedRightEarRect: CGRect {
         let notch = geometry.notchRect
         let frame = collapsedFrame
         let notchRight = notch.maxX - frame.minX
-        return CGRect(x: notchRight, y: 0, width: max(0, frame.width - notchRight), height: frame.height)
+        return CGRect(x: notchRight, y: frame.height - indicatorHeight, width: max(0, frame.width - notchRight), height: indicatorHeight)
     }
 
     /// SwiftUI 绘制用：展开窗口内（左上原点）的圆槽矩形（无刘海屏的画法）
@@ -273,6 +282,7 @@ struct PanelLayout: Equatable {
     func shouldExpand(point: CGPoint) -> Bool {
         if usesSlot { return slotRect.contains(point) }
         let notch = geometry.notchRect
+        if notch.contains(point) { return true }
         return point.x >= notch.minX - leftEarWidth && point.x <= notch.maxX + rightEarWidth
             && point.y >= geometry.screenTop - indicatorHeight && point.y <= geometry.screenTop
     }

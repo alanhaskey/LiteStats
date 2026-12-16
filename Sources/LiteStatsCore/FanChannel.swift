@@ -16,6 +16,8 @@ package enum FanChannel {
 
     package static let updatedManual: UInt8 = 6
     package static let updatedWaiting: UInt8 = 7
+    package static let cooling: UInt8 = 8
+    package static let updatedCooling: UInt8 = 9
 
     // 同模式、无定时的热更新：单字节携带 1...100 档，不接受原始寄存器值或模式变更。
     private static let adjustmentFlag: UInt8 = 0x80
@@ -106,9 +108,10 @@ package enum FanLease {
                 try governor.step(replacing: adjustment)
                 started = true
                 // 独立应答，防止客户端把更新前在途的普通心跳当成新目标已写入。
-                let reply = adjustment == nil
-                    ? (governor.manual ? FanChannel.manual : FanChannel.waiting)
-                    : (governor.manual ? FanChannel.updatedManual : FanChannel.updatedWaiting)
+                let reply: UInt8
+                if governor.cooling { reply = adjustment == nil ? FanChannel.cooling : FanChannel.updatedCooling }
+                else if governor.manual { reply = adjustment == nil ? FanChannel.manual : FanChannel.updatedManual }
+                else { reply = adjustment == nil ? FanChannel.waiting : FanChannel.updatedWaiting }
                 guard FanChannel.send(reply, to: fd) else { break }
             }
         } catch let issue as FanFailure { outcome = String(describing: issue) }

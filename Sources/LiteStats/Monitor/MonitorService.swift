@@ -68,18 +68,20 @@ final class MonitorService {
     init(configuration: MonitorConfiguration = .init()) {
         self.monitor = SystemMonitor(configuration: configuration)
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(self, selector: #selector(systemWillSleep),
+        nc.addObserver(self, selector: #selector(systemWillSleep(_:)),
                        name: NSWorkspace.willSleepNotification, object: nil)
-        nc.addObserver(self, selector: #selector(systemDidWake),
+        nc.addObserver(self, selector: #selector(systemDidWake(_:)),
                        name: NSWorkspace.didWakeNotification, object: nil)
-        nc.addObserver(self, selector: #selector(systemWillSleep),
+        nc.addObserver(self, selector: #selector(systemWillSleep(_:)),
                        name: NSWorkspace.screensDidSleepNotification, object: nil)
-        nc.addObserver(self, selector: #selector(systemDidWake),
+        nc.addObserver(self, selector: #selector(systemDidWake(_:)),
                        name: NSWorkspace.screensDidWakeNotification, object: nil)
     }
 
     var coreCount: Int { monitor.coreCount }
     var onSuspend: (() -> Void)?
+    var onSystemSleep: (() -> Void)?
+    var onSystemWake: (() -> Void)?
     private var capturingEvent = false
     var interval: TimeInterval {
         let normal = isPanelExpanded ? intervalExpanded : intervalCollapsed
@@ -180,16 +182,14 @@ final class MonitorService {
         onSnapshot?(snap, elapsed)
     }
 
-    @objc private func systemWillSleep() {
-        // 通知在主线程投递
-        MainActor.assumeIsolated { stop() }
+    @objc private func systemWillSleep(_ note: Notification) {
+        // 熄屏仅暂停统计。即使熄屏已先发生，整机睡眠仍须释放风扇。
+        if note.name == NSWorkspace.willSleepNotification { onSystemSleep?() }
+        if started { stop() }
     }
 
-    @objc private func systemDidWake() {
-        MainActor.assumeIsolated {
-            started = true
-            sampleNow()
-            restartTimer()
-        }
+    @objc private func systemDidWake(_ note: Notification) {
+        if note.name == NSWorkspace.didWakeNotification { onSystemWake?() }
+        start()
     }
 }

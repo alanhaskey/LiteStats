@@ -60,6 +60,7 @@ struct ExportHandle: NSViewRepresentable {
         var click: (() -> Void)?
         private var start: NSPoint?
         private var payloadIDs = Set<UUID>()
+        private var export: DragExport?
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) { start = event.locationInWindow }
         override func mouseUp(with event: NSEvent) {
@@ -71,15 +72,16 @@ struct ExportHandle: NSViewRepresentable {
                   hypot(event.locationInWindow.x - down.x, event.locationInWindow.y - down.y) >= 4 else { return }
             start = nil
             let writers: [NSPasteboardWriting]
-            if let clip {
+            if let clip, clip.kind != .files {
                 guard let objects = workspace.writers(clip) else { workspace.message = L("tools.missing"); return }
                 writers = objects
                 payloadIDs = []
             } else {
-                let urls = files.compactMap { $0.resolve() }
-                guard urls.count == files.count else { workspace.message = L("tools.missing"); return }
-                writers = urls.map { $0 as NSURL }
-                payloadIDs = Set(files.map(\.id))
+                let references = clip?.files ?? files
+                guard let batch = try? DragExport(files: references) else { workspace.message = L("tools.missing"); return }
+                export = batch
+                writers = batch.urls.map { $0 as NSURL }
+                payloadIDs = clip == nil ? Set(references.map(\.id)) : []
             }
             guard !writers.isEmpty else { return }
             let point = convert(event.locationInWindow, from: nil)
@@ -95,9 +97,11 @@ struct ExportHandle: NSViewRepresentable {
             beginDraggingSession(with: items, event: event, source: self).animatesToStartingPositionsOnCancelOrFail = true
         }
         func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-            context == .outsideApplication ? .copy : []
+            context == .outsideApplication ? [.copy, .generic] : []
         }
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            export?.finish(accepted: !operation.isEmpty)
+            export = nil
             workspace?.completeExport(ids: payloadIDs, operation: operation)
             payloadIDs.removeAll()
         }

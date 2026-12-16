@@ -16,11 +16,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.service = service
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(origin: .zero, size: SettingsView.size),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
             backing: .buffered,
             defer: false)
-        window.title = "LiteStats 设置"
+        window.title = "LiteStats " + L("settings.title")
+        WindowLayout.configure(window)
+        window.minSize = NSSize(width: 690, height: 440)
         window.isReleasedWhenClosed = false
         window.center()
         super.init(window: window)

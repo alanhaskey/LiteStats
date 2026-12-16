@@ -41,6 +41,8 @@ final class Workspace {
         cachedFanSession = session
         return session
     }
+    func suspendFanControl() { cachedFanSession?.suspend() }
+    func resumeFanControl() { cachedFanSession?.wake() }
     func stopFanControl() { cachedFanSession?.stop() }
 
     var available: Bool { store != nil }
@@ -71,7 +73,8 @@ final class Workspace {
         screenshotMonitor = nil
         guard available, shelfEnabled, screenshotsEnabled, let screenshotDirectory else { return }
         screenshotMonitor = ScreenshotMonitor(directory: screenshotDirectory) { [weak self] url in
-            self?.stage([url]) == true
+            guard let self, self.shelfEnabled, self.screenshotsEnabled else { return false }
+            return self.change { try $0.stage([url], protectTransient: false) }
         }
     }
 
@@ -159,11 +162,9 @@ final class Workspace {
         change { try $0.finishDrag(ids, accepted: !operation.intersection([.copy, .move, .link, .generic]).isEmpty) }
     }
 
-    func thumbnail(_ record: ClipRecord) -> NSImage? {
-        guard let data = try? store?.content(record), let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 100] as CFDictionary) else { return nil }
-        return NSImage(cgImage: image, size: .zero)
+    func previewURL(_ record: ClipRecord) -> URL? {
+        if record.kind == .files { return record.files.first?.resolve() }
+        return store?.imageURL(record)
     }
 
     /// 拖放与复制共用同一套类型转换；缺失一个文件也不静默复制不完整的文件组。

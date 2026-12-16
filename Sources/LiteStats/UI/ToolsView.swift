@@ -97,17 +97,17 @@ struct ShelfView: View {
                                     if chosen { selected.remove(file.id) } else { selected.insert(file.id) }
                                 } label: { Image(systemName: chosen ? "checkmark.circle.fill" : "circle").foregroundStyle(chosen ? Color.teal : .secondary) }
                                 HStack(spacing: 8) {
-                                    if let url { Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 28, height: 28) }
+                                    if let url { MediaThumbnail(url: url) }
                                     else { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(url?.lastPathComponent ?? file.name).lineLimit(1).truncationMode(.middle)
-                                        Text(url?.deletingLastPathComponent().lastPathComponent ?? L("tools.missing"))
+                                        Text(url == nil ? L("tools.missing") : URL(fileURLWithPath: file.path).deletingLastPathComponent().lastPathComponent)
                                             .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                     }
                                     Spacer(minLength: 0)
                                 }.overlay(ExportHandle(workspace: workspace, files: chosen ? batch : [file]))
-                                    .help(url?.path ?? L("tools.missing"))
-                                Button { if let url { NSWorkspace.shared.activateFileViewerSelecting([url]) } } label: {
+                                    .help(url == nil ? L("tools.missing") : file.path)
+                                Button { if let source = file.originalURL() ?? url { NSWorkspace.shared.activateFileViewerSelecting([source]) } } label: {
                                     Image(systemName: "magnifyingglass")
                                 }.disabled(url == nil).help(L("tools.reveal"))
                                 Button { workspace.remove([file.id]) } label: { Image(systemName: "xmark") }.help(L("tools.remove"))
@@ -186,7 +186,6 @@ struct ClipboardView: View {
 private struct ClipRow: View {
     let workspace: Workspace
     let item: ClipRecord
-    @State private var thumbnail: NSImage?
 
     private var isImageFile: Bool {
         guard item.files.count == 1, let name = item.files.first?.name else { return false }
@@ -211,7 +210,7 @@ private struct ClipRow: View {
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 8) {
-                if let thumbnail { Image(nsImage: thumbnail).resizable().scaledToFit().frame(width: 32, height: 32) }
+                if let url = workspace.previewURL(item) { MediaThumbnail(url: url, storedImage: item.kind == .image) }
                 else { Image(systemName: icon).foregroundStyle(.teal).frame(width: 32) }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.kind == .image ? Fmt.bytes(UInt64(item.size)) : item.preview)
@@ -236,7 +235,6 @@ private struct ClipRow: View {
             Button { workspace.forget(item.id) } label: { Image(systemName: "xmark") }.help(L("tools.remove"))
         }.padding(.horizontal, 9).frame(height: 43)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .onAppear { if item.kind == .image { thumbnail = workspace.thumbnail(item) } }
-            .onDisappear { thumbnail = nil }
+
     }
 }

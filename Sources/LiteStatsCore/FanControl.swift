@@ -71,13 +71,22 @@ package final class FanGovernor {
         var settled = false
         var reportedArrival = false
 
-        init(baseline: FanReading, desired: Int, actual: Double, now: ContinuousClock.Instant) {
+        init(baseline: FanReading, desired: Int, actual: Double, now: ContinuousClock.Instant, previous: Command?) {
             self.baseline = baseline
             rpm = desired
-            issued = now
-            lastProgress = now
             bestError = abs(actual - Double(desired))
-            outsideSince = now
+            // 温度跨档并不代表电机有进展。连续偏离且仍在同一侧时，保留故障计时。
+            if let previous, let since = previous.outsideSince,
+               (Double(previous.rpm) - actual) * (Double(desired) - actual) > 0 {
+                issued = previous.issued
+                lastProgress = previous.lastProgress
+                outsideSince = since
+            } else {
+                issued = now
+                lastProgress = now
+                outsideSince = now
+            }
+            mismatches = previous?.mismatches ?? 0
         }
 
         // 写入确认和电机响应不是同一件事。只有首次升降速、目标已确认且仍在明显逼近时才给额外时间。
@@ -109,6 +118,20 @@ package final class FanGovernor {
     }
     private var owned: [Int: Command] = [:]
     package var manual: Bool { !owned.isEmpty }
+    package private(set) var cooling = false
+    private var appliedDemand = FanPlan.ThermalDemand.normal
+    private var lowerSince: ContinuousClock.Instant?
+
+    // 升档立即生效；降档须连续 5 秒落在较低档，避免阈值附近反复写入、重置电机验证。
+    private func stabilized(_ next: FanPlan.ThermalDemand, at now: ContinuousClock.Instant) -> FanPlan.ThermalDemand {
+        if next < appliedDemand {
+            if lowerSince == nil { lowerSince = now }
+            guard let lowerSince, now - lowerSince >= .seconds(5) else { return appliedDemand }
+        }
+        lowerSince = nil
+        appliedDemand = next
+        return next
+    }
 
     package init(plan: FanPlan, driver: any FanDriver) {
         self.plan = plan
@@ -131,16 +154,40 @@ package final class FanGovernor {
     private func update(at now: ContinuousClock.Instant) throws {
         guard plan.valid, plan.mode != .automatic else { throw FanFailure.invalid }
         // 全停时没有已接管的电机，只探测起转；首次写入和所有手动心跳仍须完整热检查。
-        if plan.mode == .boost, !manual, try driver.bothStoppedInAutomaticMode() { return }
+        if plan.mode == .boost, !manual, !cooling, try driver.bothStoppedInAutomaticMode() { return }
         let sample = try driver.read()
         guard let heat = sample.hottest, (10...125).contains(heat) else { throw FanFailure.sensor }
-        guard heat < 90, sample.pressure == .nominal || sample.pressure == .fair else { throw FanFailure.overheat }
         guard sample.fans.map(\.index) == [0, 1], sample.modes.count == 2 else { throw FanFailure.unsupported }
-        var pending: [Command] = []
+        // 温度和两只转速传感器都必须可信；不能把无效读数当成可恢复的温度波动。
         for fan in sample.fans {
             guard let low = fan.minRPM, let high = fan.maxRPM, let rpm = fan.rpm, let target = fan.targetRPM,
                   (1000...5000).contains(low), (5000...10000).contains(high), low < high,
                   (0...high + 500).contains(rpm), (0...high + 1).contains(target) else { throw FanFailure.sensor }
+        }
+        if plan.mode == .boost {
+            for index in sample.modes.indices where owned[index] == nil && sample.modes[index] != 0 {
+                throw FanFailure.occupied
+            }
+        }
+        let demand = stabilized(plan.demand(temperature: heat, pressure: sample.pressure), at: now)
+        if demand == .system {
+            guard plan.mode == .boost else { throw FanFailure.overheat }
+            // 交还硬件，不取消用户的增强意图。释放失败、传感器异常等仍由原故障路径终止。
+            if !cooling {
+                try restore()
+                Self.log.notice("Boost suspended: peak=\(heat) pressure=\(sample.pressure.rawValue)")
+                cooling = true
+            }
+            return
+        }
+        if cooling {
+            cooling = false
+            // 使用本拍系统的最新目标；不会拿上一次手动写入的目标继续叠加。
+            Self.log.notice("Boost resumed: peak=\(heat)")
+        }
+        var pending: [Command] = []
+        for fan in sample.fans {
+            guard let low = fan.minRPM, let high = fan.maxRPM, let rpm = fan.rpm, let target = fan.targetRPM else { throw FanFailure.sensor }
             if plan.mode == .fixed && !(low...high).contains(plan.fixedRPM) { throw FanFailure.invalid }
             let i = fan.index
             let baseline: FanReading
@@ -160,10 +207,10 @@ package final class FanGovernor {
                 baseline = fan
             }
             // 原地调节也必须重新检查温度和硬件范围；增强始终按最初的系统目标计算。
-            guard let desired = plan.target(for: baseline, temperature: heat, pressure: sample.pressure) else { throw FanFailure.invalid }
+            guard let desired = plan.target(for: baseline, demand: demand) else { throw FanFailure.invalid }
             if heat >= 80, desired + 1 < (baseline.targetRPM ?? 0) { throw FanFailure.overheat }
             if owned[i]?.rpm != Int(desired) {
-                pending.append(Command(baseline: baseline, desired: Int(desired), actual: rpm, now: now))
+                pending.append(Command(baseline: baseline, desired: Int(desired), actual: rpm, now: now, previous: owned[i]))
             }
         }
         for command in pending {

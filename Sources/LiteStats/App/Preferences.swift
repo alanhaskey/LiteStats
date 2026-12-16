@@ -74,6 +74,7 @@ final class Preferences {
         static let collapsedInterval = "collapsedInterval"
         static let showMenuBarItem = "showMenuBarItem"
         static let earWidth = "earWidth"
+        static let earHeightAdjustment = "earHeightAdjustment"
         static let panelScale = "panelScale"
         static let leftIndicator = "leftIndicator"
         static let rightIndicator = "rightIndicator"
@@ -107,11 +108,26 @@ final class Preferences {
             guard scale != storedScale else { return }
             storedScale = scale
             defaults.set(scale, forKey: Key.panelScale)
-            onScaleChange?()
+            onGeometryChange?()
         }
     }
-    /// 滑块只需更新窗口几何，不重启采样器。
-    var onScaleChange: (() -> Void)?
+    private static func clampedEarAdjustment(_ value: Int) -> Int {
+        let range = PanelLayout.earAdjustmentRange
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
+    private var storedEarAdjustment: Int
+    var earHeightAdjustment: Int {
+        get { storedEarAdjustment }
+        set {
+            let value = Self.clampedEarAdjustment(newValue)
+            guard value != storedEarAdjustment else { return }
+            storedEarAdjustment = value
+            defaults.set(value, forKey: Key.earHeightAdjustment)
+            onGeometryChange?()
+        }
+    }
+    /// 只更新窗口几何，不重启采样器。
+    var onGeometryChange: (() -> Void)?
 
     /// 刘海两侧黑耳的**统一长度**（pt）。两侧一样长、与显示内容无关，内容在其中居中。
     /// 之前是按内容长度自适应，导致换一个指标耳朵就变长变短，看起来很不稳定。
@@ -170,6 +186,7 @@ final class Preferences {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        storedEarAdjustment = Self.clampedEarAdjustment(defaults.integer(forKey: Key.earHeightAdjustment))
         storedScale = Self.clampedScale(defaults.object(forKey: Key.panelScale) as? Double ?? 1)
         let expanded = defaults.double(forKey: Key.expandedInterval)
         let collapsed = defaults.double(forKey: Key.collapsedInterval)

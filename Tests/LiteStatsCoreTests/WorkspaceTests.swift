@@ -30,6 +30,64 @@ struct WorkspaceTests {
         #expect(last.files.count == 1)
     }
 
+    @Test func incomingSnapshotSurvivesSourceDeletionRestartAndCancelledDrop() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try WorkspaceStore(directory: storage)
+        let video = root.appendingPathComponent("演示 #1.mp4")
+        let bytes = Data([1, 7, 8, 9])
+        try bytes.write(to: video)
+        try store.stage([video, video])
+        try store.stage([video])
+        #expect(store.files.count == 1)
+        let ref = try #require(store.files.first)
+        let staged = try #require(ref.resolve())
+        #expect(ref.hasSnapshot && staged.lastPathComponent == video.lastPathComponent)
+        #expect(staged.standardizedFileURL != video.standardizedFileURL)
+        try FileManager.default.removeItem(at: video)
+        let reopened = try WorkspaceStore(directory: storage)
+        try reopened.finishDrag([ref.id], accepted: false)
+        let recovered = try #require(reopened.files.first?.resolve())
+        #expect(try Data(contentsOf: recovered) == bytes)
+        try reopened.finishDrag([ref.id], accepted: true)
+        #expect(reopened.files.isEmpty)
+        // 接收程序晚于松手读取，不能提前删除。
+        #expect(try Data(contentsOf: recovered) == bytes)
+        ShelfCache(store: storage).discard(ref.id)
+    }
+
+    @Test func sameNamedFilesRemainIndependentAndClearPreservesOriginals() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try WorkspaceStore(directory: storage)
+        let first = root.appendingPathComponent("demo.yaml")
+        let second = storage.appendingPathComponent("demo.yaml")
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: second)
+        try store.stage([first, second])
+        let copies = store.files.compactMap { $0.resolve() }
+        #expect(copies.count == 2 && Set(copies).count == 2)
+        #expect(try copies.map { try Data(contentsOf: $0) } == [Data([1]), Data([2])])
+        try store.removeFiles(Set(store.files.map(\.id)))
+        #expect(copies.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        #expect(try Data(contentsOf: first) == Data([1]))
+        #expect(try Data(contentsOf: second) == Data([2]))
+    }
+
+    @Test func cacheEvictionFallsBackToOriginalAndMissingInputRollsBack() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try WorkspaceStore(directory: storage)
+        let source = root.appendingPathComponent("document.txt")
+        try Data([1]).write(to: source)
+        #expect(throws: (any Error).self) { try store.stage([source, root.appendingPathComponent("missing")]) }
+        #expect(store.files.isEmpty)
+        try store.stage([source])
+        let file = try #require(store.files.first)
+        let cached = try #require(file.resolve())
+        try FileManager.default.removeItem(at: cached)
+        #expect(file.resolve()?.standardizedFileURL == source.standardizedFileURL)
+        try store.removeFiles([file.id])
+        #expect(FileManager.default.fileExists(atPath: source.path))
+    }
+
     @Test func failedBatchIsAtomic() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try WorkspaceStore(directory: storage)

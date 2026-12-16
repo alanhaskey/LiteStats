@@ -119,7 +119,7 @@ struct HistoryTrend: View {
                 if peak != nil { Text(L(singleDay ? "history.clickHour" : "history.clickDay")) }
             }.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
         }
-        .padding(15).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .padding(15).background(WindowLayout.card, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -167,7 +167,6 @@ struct HistoryCalendarPicker: View {
                     } else { Color.clear.frame(height: 28) }
                 }
             }
-            Text(L("history.heatLegend", metric.title)).font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(width: 310)
         .task(id: month) {
             let start = month

@@ -24,78 +24,125 @@ struct SettingsView: View {
     private let expandedChoices: [Double] = [0.5, 1, 2, 5]
     private let collapsedChoices: [Double] = [1, 2, 5, 10]
 
+    static let size = CGSize(width: 790, height: 628)
+    enum Page: String, CaseIterable {
+        case general = "section.general", notch = "settings.notch", tools = "tools.title"
+        case monitoring = "settings.monitor", about = "section.about"
+        var icon: String {
+            switch self {
+            case .general: "slider.horizontal.3"
+            case .notch: "macbook"
+            case .tools: "square.grid.2x2"
+            case .monitoring: "chart.xyaxis.line"
+            case .about: "info.circle"
+            }
+        }
+    }
+    @State private var page: Page = .notch
+
     var body: some View {
-        let _ = Localization.shared.resolved      // 订阅语言变化，切换后立即重绘
-        Form {
-            indicatorSection
-            displaySection
-            languageSection
-            if let workspace {
-                Section(L("tools.title")) {
-                    Toggle(L("tools.shelf"), isOn: Binding(get: { workspace.shelfEnabled }, set: { workspace.shelfEnabled = $0 }))
-                    Toggle(L("tools.screenshots"), isOn: Binding(get: { workspace.screenshotsEnabled }, set: { workspace.screenshotsEnabled = $0 }))
-                        .disabled(!workspace.available || !workspace.shelfEnabled)
-                    Toggle(L("tools.clipboard"), isOn: Binding(get: { workspace.recording }, set: { workspace.setRecording($0) }))
-                        .disabled(!workspace.available)
-                    Text(L("tools.consent")).font(.caption).foregroundStyle(.secondary)
+        let _ = Localization.shared.resolved
+        WindowShell(title: L("settings.title")) {
+            ForEach(Page.allCases, id: \.self) { option in
+                if option != .tools || workspace != nil {
+                    WindowNavItem(icon: option.icon, label: L(option.rawValue), selected: option == page) { page = option }
                 }
             }
-            samplingSection
-            historySection
-            generalSection
-            aboutSection
+        } content: {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(L(page.rawValue)).font(.system(size: 20, weight: .semibold)).padding(.horizontal, 26)
+                    .frame(height: 70).padding(.top, 11)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        switch page {
+                        case .general: generalSection; languageSection
+                        case .notch: indicatorSection; displaySection
+                        case .tools: if let workspace { toolSettings(workspace) }
+                        case .monitoring: samplingSection; historySection
+                        case .about: aboutSection
+                        }
+                    }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                }.id(page)
+            }
+            .font(.system(size: 14)).toggleStyle(.switch).controlSize(.regular)
         }
-        .formStyle(.grouped)
-        .frame(width: 460, height: 560)
         .onAppear {
-            lastCPU = SelfBenchmark.cpuSecondsAndRSS().cpu
-            lastSampleTime = Date()
             launchNote = LaunchAtLogin.isEnabled ? L("settings.enabled") : L("settings.disabled")
         }
-        .onReceive(costTimer) { _ in updateCost() }
+    }
+
+    @ViewBuilder private func toolSettings(_ workspace: Workspace) -> some View {
+        PreferenceCard(L("tools.shelf")) {
+            PreferenceRow(L("tools.shelf")) {
+                Toggle(L("tools.shelf"), isOn: Binding(get: { workspace.shelfEnabled }, set: { workspace.shelfEnabled = $0 })).labelsHidden()
+            }
+            Divider()
+            PreferenceRow(L("tools.screenshots")) {
+                Toggle(L("tools.screenshots"), isOn: Binding(get: { workspace.screenshotsEnabled }, set: { workspace.screenshotsEnabled = $0 })).labelsHidden()
+            }.disabled(!workspace.available || !workspace.shelfEnabled)
+        }
+        PreferenceCard(L("tools.clipboard")) {
+            PreferenceRow(L("tools.clipboard")) {
+                Toggle(L("tools.clipboard"), isOn: Binding(get: { workspace.recording }, set: { workspace.setRecording($0) })).labelsHidden()
+            }.disabled(!workspace.available)
+            Text(L("tools.consent")).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     // MARK: - 常驻指示条
 
+    @State private var notchScreen = ScreenGeometry.resolve()
+
     private var indicatorSection: some View {
-        Section(L("section.indicators")) {
-            Picker(L("settings.leftMetric"), selection: $preferences.leftIndicator) {
-                ForEach(IndicatorMetric.allCases) { metric in
-                    Text(metric.title).tag(metric)
-                }
+        let layout = notchScreen.map { AppDelegate.standardLayout(geometry: $0, preferences: preferences) }
+        return PreferenceCard(L("section.indicators")) {
+            NotchPreview(left: preferences.leftIndicator, right: preferences.rightIndicator, earWidth: CGFloat(preferences.earWidth), layout: layout)
+                .frame(height: 66).accessibilityLabel(L("settings.previewTitle"))
+            PreferenceRow(L("settings.leftMetric")) {
+                Picker(L("settings.leftMetric"), selection: $preferences.leftIndicator) {
+                    ForEach(IndicatorMetric.allCases) { metric in Text(metric.title).tag(metric) }
+                }.labelsHidden().frame(width: 196)
             }
-            Picker(L("settings.rightMetric"), selection: $preferences.rightIndicator) {
-                ForEach(IndicatorMetric.allCases) { metric in
-                    Text(metric.title).tag(metric)
-                }
+            Divider()
+            PreferenceRow(L("settings.rightMetric")) {
+                Picker(L("settings.rightMetric"), selection: $preferences.rightIndicator) {
+                    ForEach(IndicatorMetric.allCases) { metric in Text(metric.title).tag(metric) }
+                }.labelsHidden().frame(width: 196)
             }
+            Divider()
             HStack {
-                Text(L("settings.earWidth"))
-                Slider(value: $preferences.earWidth, in: 56...160, step: 4)
+                Text(L("settings.earWidth")).fixedSize()
+                Slider(value: Binding(get: { preferences.earWidth }, set: { preferences.earWidth = ($0 / 4).rounded() * 4 }), in: 56...160)
                 Text("\(Int(preferences.earWidth)) pt")
                     .monospacedDigit()
                     .frame(width: 52, alignment: .trailing)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L("settings.preview"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                NotchPreview(left: preferences.leftIndicator,
-                             right: preferences.rightIndicator,
-                             earWidth: CGFloat(preferences.earWidth))
-                    .frame(height: 30)
+            if let layout, !layout.usesSlot {
+                Divider()
+                PreferenceRow(L("settings.earHeight")) {
+                    Text("\(layout.earPixels) px").monospacedDigit()
+                    Stepper(L("settings.earHeight"), value: Binding(get: { layout.earPixels }, set: {
+                        preferences.earHeightAdjustment = $0 - layout.automaticEarPixels
+                    }), in: layout.earPixelRange).labelsHidden()
+                    Button { preferences.earHeightAdjustment = 0 } label: { Image(systemName: "arrow.counterclockwise") }
+                        .help(L("settings.resetEarHeight")).buttonStyle(.borderless)
+                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            notchScreen = ScreenGeometry.resolve(previous: notchScreen)
         }
     }
 
     // MARK: - 语言
 
     private var languageSection: some View {
-        Section(L("section.language")) {
-            Picker(L("settings.language"), selection: $preferences.language) {
-                ForEach(AppLanguage.allCases) { language in
-                    Text(language.title).tag(language)
-                }
+        PreferenceCard(L("section.language")) {
+            PreferenceRow(L("settings.language")) {
+                Picker(L("settings.language"), selection: $preferences.language) {
+                    ForEach(AppLanguage.allCases) { language in Text(language.title).tag(language) }
+                }.labelsHidden().frame(width: 196)
             }
         }
     }
@@ -103,20 +150,21 @@ struct SettingsView: View {
     // MARK: - 显示位置
 
     private var displaySection: some View {
-        Section(L("section.display")) {
+        PreferenceCard(L("section.display")) {
             HStack(spacing: 10) {
-                Text(L("settings.panelScale"))
-                Slider(value: $preferences.panelScale, in: Preferences.scaleRange, step: 0.05)
+                Text(L("settings.panelScale")).fixedSize()
+                Slider(value: $preferences.panelScale, in: Preferences.scaleRange)
                     .accessibilityLabel(L("settings.panelScale"))
                 Text("\(Int((preferences.panelScale * 100).rounded()))%")
                     .monospacedDigit().frame(width: 46, alignment: .trailing)
                 Button { preferences.panelScale = 1 } label: { Image(systemName: "arrow.counterclockwise") }
                     .help(L("settings.resetScale")).buttonStyle(.borderless)
             }
-            Picker(L("settings.showOn"), selection: $preferences.displayMode) {
-                ForEach(DisplayMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
+            Divider()
+            PreferenceRow(L("settings.showOn")) {
+                Picker(L("settings.showOn"), selection: $preferences.displayMode) {
+                    ForEach(DisplayMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }.labelsHidden().frame(width: 196)
             }
             .onChange(of: preferences.displayMode) { _, mode in
                 // 切到"指定屏幕"但还没选过：默认选第一块，避免出现空选择
@@ -126,10 +174,10 @@ struct SettingsView: View {
                 }
             }
             if preferences.displayMode == .specific {
-                Picker(L("settings.screen"), selection: specificDisplayBinding) {
-                    ForEach(Self.availableScreens, id: \.id) { screen in
-                        Text(screen.label).tag(screen.id)
-                    }
+                PreferenceRow(L("settings.screen")) {
+                    Picker(L("settings.screen"), selection: specificDisplayBinding) {
+                        ForEach(Self.availableScreens, id: \.id) { screen in Text(screen.label).tag(screen.id) }
+                    }.labelsHidden().frame(width: 196)
                 }
             }
         }
@@ -164,16 +212,17 @@ struct SettingsView: View {
     // MARK: - 采样
 
     private var samplingSection: some View {
-        Section(L("section.sampling")) {
-            Picker(L("settings.expandedInterval"), selection: $preferences.expandedInterval) {
-                ForEach(expandedChoices, id: \.self) { value in
-                    Text(intervalTitle(value)).tag(value)
-                }
+        PreferenceCard(L("section.sampling")) {
+            PreferenceRow(L("settings.expandedInterval")) {
+                Picker(L("settings.expandedInterval"), selection: $preferences.expandedInterval) {
+                    ForEach(expandedChoices, id: \.self) { value in Text(intervalTitle(value)).tag(value) }
+                }.labelsHidden().frame(width: 196)
             }
-            Picker(L("settings.collapsedInterval"), selection: $preferences.collapsedInterval) {
-                ForEach(collapsedChoices, id: \.self) { value in
-                    Text(intervalTitle(value)).tag(value)
-                }
+            Divider()
+            PreferenceRow(L("settings.collapsedInterval")) {
+                Picker(L("settings.collapsedInterval"), selection: $preferences.collapsedInterval) {
+                    ForEach(collapsedChoices, id: \.self) { value in Text(intervalTitle(value)).tag(value) }
+                }.labelsHidden().frame(width: 196)
             }
         }
     }
@@ -185,12 +234,16 @@ struct SettingsView: View {
     // MARK: - 通用
 
     private var generalSection: some View {
-        Section(L("section.general")) {
-            Toggle(L("settings.menuBarIcon"), isOn: $preferences.showMenuBarItem)
-            Toggle(L("settings.launchAtLogin"), isOn: $preferences.launchAtLogin)
-                .onChange(of: preferences.launchAtLogin) { _, newValue in
-                    launchNote = LaunchAtLogin.set(enabled: newValue)
-                }
+        PreferenceCard(L("settings.startup")) {
+            PreferenceRow(L("settings.menuBarIcon")) {
+                Toggle(L("settings.menuBarIcon"), isOn: $preferences.showMenuBarItem).labelsHidden()
+            }
+            Divider()
+            PreferenceRow(L("settings.launchAtLogin")) {
+                Toggle(L("settings.launchAtLogin"), isOn: $preferences.launchAtLogin).labelsHidden()
+            }.onChange(of: preferences.launchAtLogin) { _, newValue in
+                launchNote = LaunchAtLogin.set(enabled: newValue)
+            }
             if !launchNote.isEmpty {
                 Text(launchNote)
                     .font(.caption)
@@ -203,7 +256,7 @@ struct SettingsView: View {
     // MARK: - 历史统计
 
     private var historySection: some View {
-        Section(L("section.history")) {
+        PreferenceCard(L("section.history")) {
             HStack {
                 Text(L("settings.historyNote"))
                 Spacer()
@@ -215,9 +268,16 @@ struct SettingsView: View {
     // MARK: - 关于
 
     private var aboutSection: some View {
-        Section(L("section.about")) {
-            LabeledContent(L("settings.version"), value: Self.version)
-            LabeledContent(L("settings.cost"), value: costDisplay)
+        PreferenceCard(L("section.about")) {
+            HStack(spacing: 15) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64)
+                Text(Self.version).font(.title2.weight(.semibold))
+            }
+            Divider()
+            PreferenceRow(L("settings.cost")) { Text(costDisplay).foregroundStyle(.secondary).monospacedDigit() }
+                .onAppear { lastCPU = SelfBenchmark.cpuSecondsAndRSS().cpu; lastSampleTime = Date() }
+                .onReceive(costTimer) { _ in updateCost() }
+            Divider()
             HStack {
                 Button(L("settings.quit")) { NSApp.terminate(nil) }
                 Spacer()
@@ -248,26 +308,32 @@ private struct NotchPreview: View {
     let left: IndicatorMetric
     let right: IndicatorMetric
     let earWidth: CGFloat
+    let layout: PanelLayout?
 
     var body: some View {
         GeometryReader { geo in
-            let notchWidth = ScreenGeometry.resolve()?.notchRect.width ?? 220
+            let notchWidth = layout?.geometry.notchRect.width ?? 220
+            let physical = layout.flatMap { $0.usesSlot ? nil : $0 }
+            let earHeight: CGFloat = physical.map { 28 * $0.indicatorHeight / $0.bandHeight } ?? 28
+            let notchHeight: CGFloat = physical.map { 28 * $0.geometry.notchRect.height / $0.bandHeight } ?? 28
             let leftEar: CGFloat = left.needsEar ? earWidth : 0
             let rightEar: CGFloat = right.needsEar ? earWidth : 0
             let total = notchWidth + leftEar + rightEar
             let scale = min(1, geo.size.width / max(total, 1))
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
-                HStack(spacing: 0) {
-                    earView(metric: left, width: leftEar * scale, isLeft: true)
+            ZStack(alignment: .top) {
+                LinearGradient(colors: [Color(red: 0.24, green: 0.48, blue: 0.76), Color(red: 0.47, green: 0.47, blue: 0.84), Color(red: 0.75, green: 0.60, blue: 0.84)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Rectangle().fill(.white.opacity(0.16)).frame(height: 28)
+                HStack(alignment: .top, spacing: 0) {
+                    earView(metric: left, width: leftEar * scale, isLeft: true).frame(height: earHeight)
                     Rectangle()
                         .fill(.black)
-                        .frame(width: notchWidth * scale)
-                    earView(metric: right, width: rightEar * scale, isLeft: false)
-                }
-            }
+                        .frame(width: notchWidth * scale,
+                               height: left.needsEar && right.needsEar ? max(earHeight, notchHeight) : notchHeight)
+                    earView(metric: right, width: rightEar * scale, isLeft: false).frame(height: earHeight)
+                }.frame(height: 28, alignment: .top)
+            }.clipShape(RoundedRectangle(cornerRadius: 9))
         }
     }
 
@@ -280,7 +346,7 @@ private struct NotchPreview: View {
                 style: .continuous)
                 .fill(.black)
             if width > 20 {
-                Text(shortLabel(metric))
+                Label(shortLabel(metric), systemImage: metric.symbolName)
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.75))
             }

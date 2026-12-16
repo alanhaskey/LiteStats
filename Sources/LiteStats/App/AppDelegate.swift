@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         layout.cornerRadius = Theme.cornerRadius * scale
         if let preferences {
             layout.earWidth = CGFloat(preferences.earWidth)
+            layout.earHeightAdjustment = preferences.earHeightAdjustment
             layout.leftEarActive = preferences.leftIndicator.needsEar
             layout.rightEarActive = preferences.rightIndicator.needsEar
         }
@@ -55,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let prefs = Preferences()
         self.prefs = prefs
+        DispatchQueue.global(qos: .utility).async { DragExport.removeExpired() }
         workspace = Workspace()
         workspace?.watchScreenshots(in: ScreenshotMonitor.saveDirectory)
         workspace?.onFanRestoreFailure = { [weak self] in
@@ -80,14 +82,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                         now: snapshot.timestamp)
             }
         }
+        service.onSystemSleep = { [weak self] in self?.workspace?.suspendFanControl() }
+        service.onSystemWake = { [weak self] in self?.workspace?.resumeFanControl() }
         service.onSuspend = { [weak self] in
-            self?.workspace?.stopFanControl()
             self?.historyStore?.interruptEvent()
             self?.historyWindow?.eventUpdates.sample(active: false, now: Date())
         }
         // 设置界面里改任何一项都即时生效
         prefs.onChange = { [weak self] in self?.applyPreferences() }
-        prefs.onScaleChange = { [weak self] in self?.rebuildPanels() }
+        prefs.onGeometryChange = { [weak self] in self?.rebuildPanels() }
         // 屏幕增删/换位置：重建全部面板
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,

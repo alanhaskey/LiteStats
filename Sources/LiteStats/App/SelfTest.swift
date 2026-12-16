@@ -676,6 +676,24 @@ enum SelfTest {
             check("拖出成功仅移除暂存引用", workspace.files.count == 1 && FileManager.default.fileExists(atPath: note.path))
             _ = workspace.stage([note])
         }
+        do {
+            let doc = try ShelfFile(note)
+            let export = try DragExport(files: [doc])
+            defer { export.finish(accepted: false) }
+            guard let staged = export.urls.first else { check("拖出准备", false); return }
+            check("临时目录拖出提供可读独立快照，保留名称和原件",
+                  staged.lastPathComponent == note.lastPathComponent && staged.standardizedFileURL != note.standardizedFileURL &&
+                  (try? Data(contentsOf: staged)) == (try? Data(contentsOf: note)))
+            board.clearContents(); board.writeObjects(export.urls as [NSURL])
+            check("接收端识别拖出文件 URL", Workspace.fileURLs(board).first?.lastPathComponent == note.lastPathComponent)
+            let captured = workspace.files.first { $0.name == note.lastPathComponent }
+            check("拖入时即暂存副本，拖出直接使用同一文件", captured?.hasSnapshot == true && captured.map {
+                (try? DragExport(files: [$0]).urls.first) == $0.resolve()?.standardizedFileURL
+            } == true)
+            check("聊天容器需要快照，普通桌面文件无需克隆",
+                  ShelfCache.isTransient(URL.homeDirectory.appendingPathComponent("Library/Containers/example/clip.mov")) &&
+                  !ShelfCache.isTransient(URL.desktopDirectory.appendingPathComponent("clip.mov")))
+        } catch { check("隔离拖出验证", false, String(describing: error)) }
         let top = layout.geometry.screenTop - layout.bandHeight
         let x = layout.geometry.anchorX
         check("文件接近时先提示、再展开、远离时撤销",
@@ -709,7 +727,7 @@ enum SelfTest {
         check("五类内容均可记录", workspace.clips.map(\.kind) == [.image, .files, .code, .link, .text])
         if let item = workspace.clips.first {
             workspace.copy(item)
-            check("图片缩略图与原始数据回写", workspace.thumbnail(item) != nil && board.data(forType: .tiff) != nil)
+            check("图片缩略图与原始数据回写", workspace.previewURL(item).flatMap { NSImage(contentsOf: $0) } != nil && board.data(forType: .tiff) != nil)
         }
         workspace.setRecording(false)
         board.clearContents(); board.setString("ignored", forType: .string); workspace.captureChange()
@@ -731,6 +749,23 @@ enum SelfTest {
         controller.forceState(.expanded, animated: false)
         check("暂存关闭时默认进入监控", controller.presentation.page == .monitor)
         restored.shelfEnabled = true
+        let preview = examples.appendingPathComponent("Sunset.png")
+        let demo = NSImage(size: NSSize(width: 160, height: 96), flipped: false) { rect in
+            NSGradient(starting: .systemIndigo, ending: .systemOrange)?.draw(in: rect, angle: -90)
+            NSColor.systemYellow.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 87, y: 30, width: 37, height: 37)).fill()
+            NSColor(calibratedRed: 0.17, green: 0.13, blue: 0.34, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: -80, y: -80, width: 340, height: 116)).fill()
+            return true
+        }
+        if let data = demo.tiffRepresentation, let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) {
+            try? png.write(to: preview)
+            check("图片文件可在暂存与剪贴板中用于预览", restored.stage([preview]))
+            restored.setRecording(true)
+            board.clearContents(); board.writeObjects([preview as NSURL]); restored.captureChange()
+            restored.setRecording(false)
+            if let first = restored.clips.first { check("文件预览解析不丢失书签", restored.previewURL(first)?.lastPathComponent == preview.lastPathComponent) }
+        }
         for (page, name) in [(PanelPresentation.Page.monitor, "tools-monitor"), (.shelf, "shelf"), (.clipboard, "clipboard")] {
             controller.presentation.page = page
             pump(0.25)
@@ -759,16 +794,41 @@ enum SelfTest {
         let reread = Preferences(defaults: defaults)
         check("悬浮窗缩放持久化", reread.panelScale == 1.5)
         var changes = 0
-        reread.onScaleChange = { changes += 1 }
+        reread.onGeometryChange = { changes += 1 }
         reread.panelScale = 0.1
         reread.panelScale = 0.75
         reread.panelScale = .nan
         check("缩放值限幅且每次有效修改只更新一次", changes == 2 && reread.panelScale == 1)
+        reread.earHeightAdjustment = -1
+        reread.earHeightAdjustment = -1
+        check("黑耳高度持久化且不重复触发布局", changes == 3 && Preferences(defaults: defaults).earHeightAdjustment == -1)
+        reread.earHeightAdjustment = Int.min
+        check("黑耳微调限幅", reread.earHeightAdjustment == -4)
         let compact = CGRect(x: -480, y: -280, width: 480, height: 360)
         let external = ScreenGeometry(displayID: 101, name: "small", screenFrame: compact, visibleFrame: compact,
                                       menuBarHeight: 30, notchRect: ScreenGeometry.syntheticSlot(screenFrame: compact, menuBarHeight: 30),
                                       hasPhysicalNotch: false, backingScale: 1)
+        for factor: CGFloat in [1, 2] {
+            let physical = ScreenGeometry(displayID: 102, name: "notch", screenFrame: compact, visibleFrame: compact,
+                                          menuBarHeight: 39, notchRect: CGRect(x: -330, y: compact.maxY - 38, width: 180, height: 38),
+                                          hasPhysicalNotch: true, backingScale: factor)
+            var ears = PanelLayout(geometry: physical)
+            ears.leftEarActive = true; ears.rightEarActive = true
+            let automatic = ears.indicatorHeight
+            ears.earHeightAdjustment = -1
+            check("黑耳 \(Int(factor))× 单步恰好 1 px", (automatic - ears.indicatorHeight) * factor == 1 && ears.indicatorHeight == 38)
+            ears.earHeightAdjustment = -4
+            let y = physical.notchRect.minY + 0.5 / factor
+            check("缩短左右耳只收窄两侧命中区域 \(Int(factor))×",
+                  ears.shouldExpand(point: CGPoint(x: physical.anchorX, y: y))
+                  && !ears.shouldExpand(point: CGPoint(x: physical.notchRect.minX - 2, y: y))
+                  && !ears.shouldExpand(point: CGPoint(x: physical.notchRect.maxX + 2, y: y)))
+            ears.earHeightAdjustment = 4
+            check("黑耳增高不越过菜单栏 \(Int(factor))×", ears.indicatorHeight == 39 && ears.earPixelRange.upperBound == Int(39 * factor))
+        }
         let fitted = AppDelegate.standardLayout(geometry: external, preferences: prefs)
+        var slot = fitted; slot.earHeightAdjustment = -4
+        check("黑耳高度不改变无刘海圆槽", slot.slotRect == fitted.slotRect && slot.indicatorHeight == fitted.indicatorHeight)
         check("小屏按可用区域限制缩放", compact.contains(fitted.expandedFrame) && fitted.contentScale < 1.5)
         prefs.panelScale = 0.75
         prefs.earWidth = 160; prefs.leftIndicator = .cpu; prefs.rightIndicator = .memory
@@ -789,7 +849,7 @@ enum SelfTest {
         controller.presentation.page = .shelf
         pump(0.15)
         if let bitmap = controller.renderContentBitmap() { dump(bitmap, suffix: "shelf-empty") }
-        var draft = FanPlan(); draft.mode = .boost; draft.fixedRPM = 3694
+        var draft = FanPlan(); draft.fixedRPM = 3694
         defaults.set(try? JSONEncoder().encode(draft), forKey: "tools.fanDraft")
         if Bundle.main.bundleURL.pathExtension == "app" {
             check("应用与辅助服务均可读取签名摘要", FanAuthorization.codeHash()?.count == 40 && FanAuthorization.codeHash(FanAuthorization.helper)?.count == 40)
@@ -797,8 +857,9 @@ enum SelfTest {
         }
         controller.show(.fans)
         pump(0.4)
-        check("悬浮窗风扇页加载并迁移旧转速", controller.presentation.page == .fans && restored.fanSession.draft.fixedRPM == 3700)
-        for (mode, name) in [(FanPlan.Mode.boost, "fan-plan"), (.fixed, "fan-fixed"), (.automatic, "fan-system")] {
+        check("悬浮窗风扇页加载并迁移旧转速", controller.presentation.page == .fans && restored.fanSession.draft.fixedRPM == 3700 &&
+              restored.fanSession.draft.mode == .boost && restored.fanSession.active == nil)
+        for (mode, name) in [(FanPlan.Mode.boost, "fan-plan"), (.fixed, "fan-fixed")] {
             restored.fanSession.draft.mode = mode
             pump(0.2)
             if let bitmap = controller.renderContentBitmap() {
@@ -1080,6 +1141,12 @@ enum SelfTest {
                   && (ink?.height ?? 0) > content.bounds.height * 0.7,
                   "着色 \(String(format: "%.1f%%", coverage * 100)) 范围 \(ink.map { rect($0) } ?? "无")")
             dump(bitmap, suffix: "history")
+            if let window = controller.window,
+               let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                            windowNumber: window.windowNumber, context: nil, characters: "r",
+                                            charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15) {
+                check("历史窗口保留 ⌘R 快捷刷新", window.performKeyEquivalent(with: event) && controller.eventUpdates.reportRevision == 1)
+            }
 
             // 再渲染一张"近 7 天"的（每天负载视图：柱子按天、悬浮显示月日）
             let weekController = HistoryWindowController(store: store, initialSelection: .last7Days)
@@ -1224,7 +1291,7 @@ enum SelfTest {
 
         if let bitmap = controller.renderContentBitmap() {
             let scale = CGFloat(bitmap.pixelsWide) / max(layout.collapsedFrame.width, 1)
-            // 窗口内左上原点坐标：黑耳占满整个高度，x 与左下原点一致
+            // 窗口内左上原点坐标：黑耳贴顶，x 与左下原点一致
             let leftPoint = CGPoint(x: leftEar.midX, y: leftEar.height / 2)
             let rightPoint = CGPoint(x: rightEar.midX, y: rightEar.height / 2)
             let notchPoint = CGPoint(x: layout.collapsedFrame.width / 2, y: layout.collapsedFrame.height / 2)
@@ -1233,7 +1300,17 @@ enum SelfTest {
                 check("左右耳最底一行像素不透底", [leftEar.midX, rightEar.midX].allSatisfy {
                     alphaAt(bitmap, point: CGPoint(x: $0, y: y), scale: scale) >= 254
                 }, "高度 \(layout.indicatorHeight)pt / \(layout.indicatorHeight * scale)px")
-                check("耳高补偿最多两像素且不越过菜单栏", layout.indicatorHeight <= layout.bandHeight && (layout.indicatorHeight - notch.height) * scale <= 2.01)
+                check("黑耳默认补偿一像素且不越过菜单栏", layout.indicatorHeight <= layout.bandHeight && (layout.indicatorHeight - notch.height) * scale <= 1.01)
+                var trimmed = layout; trimmed.earHeightAdjustment = -1
+                controller.applyLayout(trimmed)
+                pump(0.05)
+                if let shorter = controller.renderContentBitmap() {
+                    check("黑耳实时缩短一像素，底下无残边", [leftEar.midX, rightEar.midX].allSatisfy {
+                        alphaAt(shorter, point: CGPoint(x: $0, y: y), scale: scale) < 2
+                        && alphaAt(shorter, point: CGPoint(x: $0, y: y - 1 / scale), scale: scale) >= 254
+                    })
+                }
+                controller.applyLayout(layout)
             }
             let leftAlpha = alphaAt(bitmap, point: leftPoint, scale: scale)
             let rightAlpha = alphaAt(bitmap, point: rightPoint, scale: scale)
@@ -1548,7 +1625,10 @@ enum SelfTest {
         preferences.rightIndicator = .temperature
         preferences.earWidth = 104
 
-        let controller = SettingsWindowController(preferences: preferences, service: service,
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workspace = Workspace(directory: root, defaults: defaults)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = SettingsWindowController(preferences: preferences, service: service, workspace: workspace,
                                                   onOpenHistory: {})
         controller.present()
         pump(0.8)
@@ -1558,7 +1638,7 @@ enum SelfTest {
             return
         }
         check("设置窗口可以打开", window.isVisible)
-        check("设置窗口标题正确", window.title == "LiteStats 设置", window.title)
+        check("设置窗口标题正确", window.title == "LiteStats " + L("settings.title"), window.title)
 
         if let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
             content.cacheDisplay(in: content.bounds, to: bitmap)

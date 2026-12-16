@@ -33,7 +33,7 @@ private func clock(_ date: Date) -> String {
 
 /// 摘要与趋势保持所选日期范围；只有明确点击时段，应用表才切换到该小时。
 struct HistoryView: View {
-    static let size = CGSize(width: 728, height: 678)
+    static let size = CGSize(width: 942, height: 704)
     let store: HistoryStore
     let eventUpdates: EventUpdates
     @State private var selection: HistorySelection
@@ -46,7 +46,6 @@ struct HistoryView: View {
     @State private var showEvents: Bool
     @State private var showResetAlert = false
     @State private var resetNote = ""
-    @State private var revision = 0
     @State private var updatedAt = Date()
 
     init(store: HistoryStore, eventUpdates: EventUpdates, initialSelection: HistorySelection = .today, showEvents: Bool = false) {
@@ -63,23 +62,41 @@ struct HistoryView: View {
 
     var body: some View {
         let _ = Localization.shared.resolved
-        let request = Request(selection: selection, revision: revision)
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            if let report {
-                overview(report)
-                HistoryTrend(slots: report.slots, events: report.events, metric: metric, singleDay: selection.singleDay,
-                             selected: focus?.id, onSelect: selectSlot)
-                    .id(selection)
-                details(report)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        let request = Request(selection: selection, revision: eventUpdates.reportRevision)
+        WindowShell(title: L("history.title")) {
+            railHeading(L("history.rangeLabel"))
+            rangeButton(.today, "sun.max", "history.today")
+            rangeButton(.last7Days, "calendar", "history.last7")
+            rangeButton(.thisMonth, "calendar.badge.clock", "history.thisMonth")
+            if selection.isCustom { rangeButton(selection, "calendar.circle", "history.customDay") }
+            Divider().padding(.vertical, 11).padding(.horizontal, 10)
+            railHeading(L("history.detailsLabel"))
+            WindowNavItem(icon: "list.number", label: L("history.appRanking"), selected: !showEvents) { showEvents = false }
+            WindowNavItem(icon: "waveform.path.ecg", label: L("history.eventsLabel"), selected: showEvents) { showEvents = true }
+        } content: {
+            VStack(spacing: 0) {
+                header.padding(.horizontal, 24).frame(height: 66).padding(.top, 12)
+                Divider()
+                GeometryReader { available in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if let report {
+                                overview(report)
+                                HistoryTrend(slots: report.slots, events: report.events, metric: metric, singleDay: selection.singleDay,
+                                             selected: focus?.id, onSelect: selectSlot)
+                                    .id(selection)
+                                details(report)
+                                    .padding(15).frame(height: max(205, available.size.height - 426), alignment: .topLeading)
+                                    .background(WindowLayout.card, in: RoundedRectangle(cornerRadius: 12))
+                            } else {
+                                ProgressView().frame(maxWidth: .infinity, minHeight: 340)
+                            }
+                            footer
+                        }.padding(.horizontal, 22).padding(.vertical, 16)
+                    }
+                }
             }
-            footer
         }
-        .padding(20)
-        .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
-        .background(Color(nsColor: .windowBackgroundColor))
         .task(id: request) {
             let now = Date()
             let data = await Task.detached(priority: .userInitiated) { [store] in
@@ -88,6 +105,10 @@ struct HistoryView: View {
             guard !Task.isCancelled else { return }
             report = data
             updatedAt = now
+        }
+        .onChange(of: eventUpdates.reportRevision) {
+            focus = nil
+            hourApps = nil
         }
         .onChange(of: eventUpdates.revision) {
             guard let range = report?.range else { return }
@@ -100,6 +121,17 @@ struct HistoryView: View {
             }.value
             guard !Task.isCancelled else { return }
             hourApps = apps
+        }
+    }
+
+    private func railHeading(_ text: String) -> some View {
+        Text(text).foregroundStyle(.secondary).font(.system(size: 11, weight: .medium))
+            .padding(.leading, 12).padding(.bottom, 4)
+    }
+
+    private func rangeButton(_ range: HistorySelection, _ icon: String, _ key: String) -> some View {
+        WindowNavItem(icon: icon, label: L(key), selected: selection == range) {
+            if selection != range { changeRange(range) }
         }
     }
 
@@ -134,7 +166,7 @@ struct HistoryView: View {
                     Image(systemName: "calendar").foregroundStyle(.secondary)
                     Text(selection.singleDay ? HistoryCalendar.dayTitle(range.start) :
                             HistoryCalendar.dayTitle(range.start) + " – " + HistoryCalendar.dayTitle(range.end.addingTimeInterval(-1)))
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                     Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -148,18 +180,6 @@ struct HistoryView: View {
                 }
             }
             Spacer()
-            Picker("", selection: Binding(get: { selection }, set: { changeRange($0) })) {
-                Text(L("history.today")).tag(HistorySelection.today)
-                Text(L("history.last7")).tag(HistorySelection.last7Days)
-                Text(L("history.thisMonth")).tag(HistorySelection.thisMonth)
-                if case .day = selection { Text(L("history.customDay")).tag(selection) }
-            }.labelsHidden().pickerStyle(.segmented).frame(width: selection.isCustom ? 325 : 248)
-            Button {
-                focus = nil
-                hourApps = nil
-                revision += 1
-            } label: { Image(systemName: "arrow.clockwise") }
-                .help(L("history.refresh")).keyboardShortcut("r", modifiers: .command)
         }
     }
 
@@ -188,9 +208,8 @@ struct HistoryView: View {
                         }
                         .lineLimit(1).minimumScaleFactor(0.8).padding(13)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(item == metric ? item.color.opacity(0.11) : Color.primary.opacity(0.04),
-                                    in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(item == metric ? item.color : Color.primary.opacity(0.08), lineWidth: 1))
+                        .background(WindowLayout.card, in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(item == metric ? Color.accentColor : Color.clear, lineWidth: 2))
                         .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityAddTraits(item == metric ? .isSelected : [])
                 }
@@ -222,10 +241,8 @@ struct HistoryView: View {
         let events = focus.map { slot in data.events.filter { $0.overlaps(slot.interval) } } ?? data.events
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
-                Picker("", selection: $showEvents) {
-                    Text(L("history.appRanking")).tag(false)
-                    Text(L("event.count", events.count)).tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 238)
+                Text(showEvents ? L("event.count", events.count) : L("history.appRanking"))
+                    .font(.system(size: 15, weight: .semibold))
                 if let focus {
                     Text(clock(focus.id) + " – " + clock(focus.interval.end)).foregroundStyle(metric.color).monospacedDigit()
                     Spacer()
@@ -321,7 +338,7 @@ struct HistoryView: View {
                     Button(L("history.clearConfirm"), role: .destructive) {
                         do {
                             try store.resetAll()
-                            report = nil; focus = nil; hourApps = nil; revision += 1
+                            report = nil; eventUpdates.reportRevision &+= 1
                             resetNote = L("history.cleared")
                         } catch { resetNote = L("history.clearFailed", error.localizedDescription) }
                     }

@@ -45,11 +45,16 @@ struct MetricsContent: View {
             Hairline()
             bottomCells.frame(height: 56)
             Hairline()
-            networkInfoRow.frame(height: 12)
+            HStack(spacing: 8) {
+                networkInfoRow
+                uptimeLabel
+            }.frame(height: 18)
             Hairline()
-            thermalRow.frame(height: 14)
-            Hairline()
-            footer.frame(height: 13)
+            HStack(spacing: 8) {
+                thermalRow
+                Text(diskText).font(.system(size: 10)).foregroundStyle(Theme.label)
+                    .lineLimit(1).minimumScaleFactor(0.78)
+            }.frame(height: 18)
         }
         .padding(Theme.padding)
         .frame(width: Theme.panelWidth, height: Theme.bodyHeight, alignment: .top)
@@ -103,7 +108,7 @@ struct MetricsContent: View {
 
     private var thermalRow: some View {
         let thermal = snap?.thermal
-        return HStack(spacing: 16) {
+        return HStack(spacing: 10) {
             HStack(spacing: 4) {
                 Text(L("panel.temperature"))
                     .font(.system(size: 9))
@@ -347,22 +352,13 @@ struct MetricsContent: View {
 
     // MARK: - 页脚
 
-    private var footer: some View {
-        HStack(spacing: 0) {
-            Text(diskText)
-            Spacer(minLength: 6)
-            if let snap {
-                let date = snap.bootDate.formatted(Date.FormatStyle(date: .numeric, time: .standard, locale: Localization.shared.locale))
-                Text(L("panel.uptime", Fmt.uptime(snap.uptime)))
-                    .help(L("panel.bootDate", date))
-            } else {
-                Text("—")
-            }
-        }
-        .font(.system(size: 9))
-        .foregroundStyle(Theme.subtle)
-        .lineLimit(1)
-        .minimumScaleFactor(0.8)
+    @ViewBuilder private var uptimeLabel: some View {
+        if let snap {
+            let date = snap.bootDate.formatted(Date.FormatStyle(date: .numeric, time: .standard, locale: Localization.shared.locale))
+            Text(L("panel.uptime", Fmt.uptime(snap.uptime)))
+                .font(.system(size: 10)).foregroundStyle(Theme.label).lineLimit(1).minimumScaleFactor(0.8)
+                .help(L("panel.bootDate", date))
+        } else { Text("—") }
     }
 
     private var diskText: String {

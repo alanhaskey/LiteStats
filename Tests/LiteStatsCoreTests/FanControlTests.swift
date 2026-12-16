@@ -97,9 +97,157 @@ struct FanControlTests {
         let control = make(hw, mode: .boost)
         for _ in 0..<10 { try control.step() }
         #expect(hw.fullReads == 0 && hw.mutations == 0)
-        hw.heat = 95; hw.measured[0] = 2500
+        hw.pressure = .critical; hw.measured[0] = 2500
+        try control.step()
+        #expect(control.cooling && !control.manual && hw.fullReads == 1 && hw.mutations == 0)
+    }
+
+    @Test func boostStartsAtMaximumWhenAlreadyHot() throws {
+        let hw = FakeFans()
+        hw.targets = [5000, 5000]; hw.measured = hw.targets; hw.heat = 98
+        let control = make(hw, mode: .boost)
+        try control.step()
+        #expect(hw.targets == [7826, 7826] && control.manual && !control.cooling)
+        var plan = FanPlan(); plan.mode = .boost; plan.boost = 10
+        try control.step(replacing: plan)
+        #expect(hw.mutations == 4 && hw.targets == [7826, 7826])
+        try control.restore()
+    }
+
+    @Test func boostEscalatesWithoutCompoundingOrChattering() throws {
+        let hw = FakeFans()
+        hw.targets = [5000, 6000]; hw.measured = hw.targets
+        let control = make(hw, mode: .boost)
+        let t = ContinuousClock.now
+        try control.step(at: t)
+        #expect(hw.targets == [6250, 7500])
+        hw.heat = 90
+        try control.step(at: t + .seconds(1))
+        #expect(hw.targets == [7044, 7500])
+        hw.heat = 98
+        try control.step(at: t + .seconds(2))
+        #expect(hw.targets == [7826, 7826] && hw.modes == [1, 1])
+        for tick in 3...12 {
+            hw.heat = tick.isMultiple(of: 2) ? 95 : 94
+            try control.step(at: t + .seconds(tick))
+        }
+        #expect(hw.mutations == 7)
+        hw.heat = 78
+        try control.step(at: t + .seconds(13))
+        try control.step(at: t + .seconds(17))
+        #expect(hw.targets == [7826, 7826])
+        try control.step(at: t + .seconds(18))
+        #expect(hw.targets == [6250, 7500] && hw.modes == [1, 1])
+        try control.restore()
+    }
+
+    @Test func seriousBoostRespectsStoppedFansAndCriticalRelease() throws {
+        let hw = FakeFans()
+        let control = make(hw, mode: .boost)
+        let t = ContinuousClock.now
+        hw.measured[0] = 0; hw.pressure = .serious
+        try control.step(at: t)
+        #expect(hw.targets == [3500, 7826] && hw.modes == [0, 1])
+        hw.pressure = .critical
+        try control.step(at: t + .seconds(1))
+        #expect(hw.modes == [0, 0] && control.cooling)
+        hw.pressure = .fair; hw.heat = 98; hw.measured = [5000, 5000]; hw.targets = hw.measured
+        for tick in 2...7 { try control.step(at: t + .seconds(tick)) }
+        #expect(hw.targets == [7826, 7826] && hw.modes == [1, 1] && !control.cooling)
+        try control.restore()
+    }
+
+    @Test func thermalStepsDoNotRestartFaultDeadlines() throws {
+        for stalled in [false, true] {
+            let hw = FakeFans()
+            hw.stalled = stalled; hw.ignoreRPM = !stalled
+            let control = make(hw, mode: .boost)
+            let t = ContinuousClock.now
+            hw.heat = 90
+            try control.step(at: t)
+            hw.heat = 98
+            try control.step(at: t + .seconds(1))
+            hw.heat = 91
+            let deadline = stalled ? 8 : 3
+            for tick in 2..<deadline { try control.step(at: t + .seconds(tick)) }
+            #expect(throws: stalled ? FanFailure.stalled : .targetRejected) {
+                try control.step(at: t + .seconds(deadline))
+            }
+            #expect(hw.modes == [0, 0])
+        }
+    }
+
+    @Test func highHeatWriteFailureReleasesBothFans() throws {
+        let hw = FakeFans()
+        let control = make(hw, mode: .boost)
+        try control.step()
+        hw.heat = 98; hw.failWrite = 1
+        #expect(throws: FanFailure.write) { try control.step() }
+        #expect(hw.modes == [0, 0] && !control.manual)
+    }
+
+    @Test func fixedTargetCannotUndercutKnownHotSystemTarget() throws {
+        let hw = FakeFans()
+        hw.targets = [5000, 6000]; hw.measured = hw.targets
+        let control = make(hw, rpm: 5000)
+        try control.step()
+        hw.heat = 80
         #expect(throws: FanFailure.overheat) { try control.step() }
-        #expect(hw.fullReads == 1 && hw.mutations == 0)
+        #expect(hw.modes == [0, 0])
+    }
+
+    @Test func boostReturnsToSystemThenRebasesOnFreshTargets() throws {
+        let hw = FakeFans()
+        let control = make(hw, mode: .boost)
+        let t = ContinuousClock.now
+        try control.step(at: t)
+        #expect(hw.targets == [4375, 4625])
+        hw.pressure = .critical
+        try control.step(at: t + .seconds(1))
+        #expect(control.cooling && hw.modes == [0, 0] && !control.manual)
+        hw.targets = [4500, 0]; hw.measured = [4498, 0]
+        hw.pressure = .nominal
+        try control.step(at: t + .seconds(2))
+        hw.pressure = .critical
+        try control.step(at: t + .seconds(6))
+        hw.pressure = .fair
+        for tick in 7...11 { try control.step(at: t + .seconds(tick)) }
+        #expect(control.cooling && hw.mutations == 6)
+        try control.step(at: t + .seconds(12))
+        #expect(!control.cooling && hw.modes == [1, 0] && hw.targets == [5625, 0])
+        try control.restore()
+    }
+
+    @Test func coolingKeepsLatestBoostAndWaitsForSystemSpinUp() throws {
+        let hw = FakeFans()
+        let control = make(hw, mode: .boost)
+        let t = ContinuousClock.now
+        hw.pressure = .critical
+        try control.step(at: t)
+        var plan = FanPlan(); plan.mode = .boost; plan.boost = 40
+        try control.step(replacing: plan, at: t + .seconds(1))
+        #expect(control.cooling && hw.mutations == 0)
+        hw.pressure = .nominal; hw.targets = [0, 0]; hw.measured = [0, 0]
+        for tick in 2...7 { try control.step(at: t + .seconds(tick)) }
+        #expect(!control.cooling && !control.manual && hw.mutations == 0)
+        hw.targets[1] = 3000; hw.measured[1] = 2800
+        try control.step(at: t + .seconds(8))
+        #expect(hw.targets == [0, 4200])
+        try control.restore()
+    }
+
+    @Test func coolingNeverHidesHardwareFaults() throws {
+        let hw = FakeFans()
+        let control = make(hw, mode: .boost)
+        try control.step()
+        hw.refuseRecovery = 1; hw.pressure = .critical
+        #expect(throws: FanFailure.restoration) { try control.step() }
+        #expect(!control.cooling)
+        hw.refuseRecovery = nil; try control.restore()
+        try control.step()
+        hw.heat = nil
+        #expect(throws: FanFailure.sensor) { try control.step() }
+        #expect(hw.modes == [0, 0])
     }
 
     @Test func boostDoesNotTouchAnotherControllersFan() throws {
@@ -298,7 +446,7 @@ struct FanControlTests {
 
 @Suite("风扇授权会话（隔离通道）")
 struct FanLeaseTests {
-    private func run(_ send: (Int32) -> Void, mode: FanPlan.Mode = .fixed, stopped: Bool = false) throws -> (String, [Int], Int) {
+    private func run(_ send: (Int32) -> Void, mode: FanPlan.Mode = .fixed, stopped: Bool = false, critical: Bool = false) throws -> (String, [Int], Int) {
         var pair = [Int32](repeating: -1, count: 2)
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
         let app = pair[0], helper = pair[1]
@@ -307,6 +455,7 @@ struct FanLeaseTests {
         var plan = FanPlan(); plan.mode = mode
         let hw = FakeFans()
         if stopped { hw.measured = [0, 0] }
+        if critical { hw.pressure = .critical }
         if mode == .automatic { hw.modes = [1, 1] }
         send(app)
         defer { close(app) }
@@ -371,6 +520,24 @@ struct FanLeaseTests {
             }
         }
         #expect(outcome == "stopped" && modes == [0, 0] && writes == 8)
+    }
+
+    @Test func boostLeaseCanBeAdjustedAndCancelledWhileCooling() throws {
+        var plan = FanPlan(); plan.mode = .boost
+        let initial = FanRequest(plan: plan)
+        plan.boost = 45
+        let byte = try #require(FanChannel.adjustment(from: initial, to: FanRequest(plan: plan)))
+        let (result, modes, writes) = try run({ fd in
+            DispatchQueue.global().async {
+                guard (try? FanChannel.read(fd)) == FanChannel.ready else { return }
+                _ = FanChannel.send(FanChannel.pulse, to: fd)
+                #expect((try? FanChannel.read(fd)) == FanChannel.cooling)
+                _ = FanChannel.send(byte, to: fd)
+                #expect((try? FanChannel.read(fd)) == FanChannel.updatedCooling)
+                shutdown(fd, SHUT_RDWR)
+            }
+        }, mode: .boost, critical: true)
+        #expect(result == "stopped" && modes == [0, 0] && writes == 0)
     }
 
     @Test func explicitRestoreDoesNotSetTargets() throws {
@@ -445,6 +612,39 @@ struct FanXPCTests {
             #expect(try receive() == FanChannel.manual)
             shutdown(fd, SHUT_RDWR)
             #expect(semaphore.wait(timeout: .now() + 3) == .success)
+        }
+    }
+}
+
+
+@Suite("睡眠与唤醒策略")
+struct FanWakeTests {
+    @Test func waitsForBothSignalsAndResumesOnlyOnce() {
+        for mode in [FanPlan.Mode.fixed, .boost] {
+            for wakeFirst in [true, false] {
+                var policy = FanWakePolicy()
+                var plan = FanPlan(); plan.mode = mode
+                let request = FanRequest(plan: plan)
+                policy.suspend(active: request)
+                policy.suspend(active: nil)
+                if wakeFirst { policy.wake() } else { policy.didRelease(success: true) }
+                #expect(policy.take() == nil)
+                if wakeFirst { policy.didRelease(success: true) } else { policy.wake() }
+                #expect(policy.take() == request)
+                policy.wake()
+                #expect(policy.take() == nil)
+            }
+        }
+    }
+
+    @Test func noRetryForFaultsTimersOrInactiveSessions() {
+        var plan = FanPlan(); plan.mode = .boost
+        for active in [nil, FanRequest(plan: FanPlan()), FanRequest(plan: plan, seconds: 600), FanRequest(plan: plan)] {
+            var policy = FanWakePolicy()
+            policy.suspend(active: active)
+            policy.didRelease(success: active?.plan.mode != .boost || active?.seconds != 0)
+            policy.wake()
+            #expect(policy.take() == nil)
         }
     }
 }

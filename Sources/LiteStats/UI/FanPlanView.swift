@@ -16,8 +16,11 @@ struct FanPlanView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 Image(systemName: "fanblades").foregroundStyle(.teal)
-                Text(session.active.map { L("fan." + $0.plan.mode.rawValue) } ?? L("tools.fans"))
+                Text(session.uncertain ? L("tools.fans") : L("fan." + (session.active?.plan.mode ?? .automatic).rawValue))
                     .fontWeight(.semibold)
+                if let plan = session.active?.plan, plan.mode == .boost {
+                    Text("+\(Int(plan.boost))%").foregroundStyle(.teal).monospacedDigit()
+                }
                 if session.remaining > 0 {
                     Text(String(format: "%02d:%02d", session.remaining / 60, session.remaining % 60))
                         .foregroundStyle(.secondary).monospacedDigit()
@@ -39,9 +42,9 @@ struct FanPlanView: View {
             }
             Group {
                 Picker(L("tools.fans"), selection: $session.draft.mode) {
-                    ForEach(FanPlan.Mode.allCases, id: \.self) { mode in Text(L("fan." + mode.rawValue)).tag(mode) }
+                    ForEach([FanPlan.Mode.boost, .fixed], id: \.self) { mode in Text(L("fan." + mode.rawValue)).tag(mode) }
                 }.labelsHidden().pickerStyle(.segmented)
-                if session.draft.mode != .automatic && !session.uncertain {
+                if !session.uncertain {
                     if session.draft.mode == .boost {
                         slider(L("fan.boostAmount"), $session.draft.boost, 1...100, "%")
                             .help(L("fan.boostHelp"))
@@ -131,23 +134,24 @@ struct FanPlanView: View {
                 Text(L(progress)).foregroundStyle(.teal)
             }
             Spacer(minLength: 0)
-            if session.active != nil || session.uncertain || request.plan.mode == .automatic {
-                Button(L("fan.restore")) {
-                    session.draft.mode = .automatic
-                    session.apply(FanRequest(plan: FanPlan()))
-                }.disabled(session.busy || !FanCompatibility.supported || (!session.installed && !session.uncertain))
+            actionButton(L("fan.restore"), enabled: !session.busy && (session.active != nil || session.uncertain)) {
+                session.apply(FanRequest(plan: FanPlan()))
             }
-            if !session.uncertain && request.plan.mode != .automatic {
+            if !session.uncertain {
                 let canApply = FanCompatibility.supported && enabled && !session.busy && request.valid &&
                     (request.seconds != 0 || request != session.active)
-                Button { session.apply(request) } label: {
-                    Text(L(session.installed ? "fan.apply" : "fan.install")).fontWeight(.semibold)
-                        .padding(.horizontal, 14).frame(height: 24)
-                        .foregroundStyle(canApply ? Color.black : Color.secondary)
-                        .background(canApply ? Color.teal : Color.white.opacity(0.1), in: Capsule())
-                }.buttonStyle(.plain).disabled(!canApply)
+                actionButton(L(session.installed ? "fan.apply" : "fan.install"), enabled: canApply) { session.apply(request) }
             }
         }.font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func actionButton(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).fontWeight(.semibold).lineLimit(1).padding(.horizontal, 9)
+                .frame(minWidth: 86, minHeight: 25)
+                .foregroundStyle(enabled ? Color.black : Color.secondary)
+                .background(enabled ? Color.teal : Color.white.opacity(0.1), in: Capsule())
+        }.buttonStyle(.plain).disabled(!enabled)
     }
 
     private func slider(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,

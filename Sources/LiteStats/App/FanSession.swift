@@ -140,7 +140,9 @@ final class FanSession {
         self.defaults = defaults
         var saved = defaults.data(forKey: "tools.fanDraft").flatMap { try? JSONDecoder().decode(FanPlan.self, from: $0) } ?? FanPlan()
         saved.fixedRPM = FanPlan.snappedRPM(saved.fixedRPM, in: 100...30000)
-        draft = saved.valid ? saved : FanPlan()
+        if !saved.valid { saved = FanPlan() }
+        if saved.mode == .automatic { saved.mode = .boost }
+        draft = saved
     }
 
     private(set) var installed = FanAuthorization.installed
@@ -162,11 +164,12 @@ final class FanSession {
     private var generation = 0
     private var started = false
     private var queued: FanRequest?
+    private var wakePolicy = FanWakePolicy()
     var busy: Bool { pending != nil || status == "stopping" || status == "authorizing" }
     private(set) var hasService = FileManager.default.fileExists(atPath: FanAuthorization.job.path)
 
     func apply(_ request: FanRequest) {
-        guard !busy, request.valid, !uncertain || request.plan.mode == .automatic else { return }
+        guard !wakePolicy.sleeping, !busy, request.valid, !uncertain || request.plan.mode == .automatic else { return }
         if request == active && request.seconds == 0 { return }
         guard FanCompatibility.supported else { status = "unsupported"; return }
         guard installed else {
@@ -278,9 +281,10 @@ final class FanSession {
                     if pending.plan.mode == .boost, let releasedAt, lastReply - releasedAt < .seconds(1) { continue }
                     heartbeat()
                     if channel < 0 { return }
-                case FanChannel.manual, FanChannel.waiting, FanChannel.updatedManual, FanChannel.updatedWaiting:
+                case FanChannel.manual, FanChannel.waiting, FanChannel.cooling,
+                     FanChannel.updatedManual, FanChannel.updatedWaiting, FanChannel.updatedCooling:
                     guard started else { disconnect(); return }
-                    let updated = value == FanChannel.updatedManual || value == FanChannel.updatedWaiting
+                    let updated = value == FanChannel.updatedManual || value == FanChannel.updatedWaiting || value == FanChannel.updatedCooling
                     if let pending {
                         if active != nil && !updated { continue }
                         let elapsed = (lastReply - sentAt).components
@@ -289,7 +293,11 @@ final class FanSession {
                         active = pending
                         self.pending = nil
                     }
-                    status = (value == FanChannel.manual || value == FanChannel.updatedManual) ? "manual" : "waiting"
+                    switch value {
+                    case FanChannel.manual, FanChannel.updatedManual: status = "manual"
+                    case FanChannel.cooling, FanChannel.updatedCooling: status = "cooling"
+                    default: status = "waiting"
+                    }
                 case FanChannel.finished: disconnect(); return
                 default: disconnect(); return
                 }
@@ -298,6 +306,7 @@ final class FanSession {
     }
 
     private func heartbeat() {
+        guard !wakePolicy.sleeping else { return }
         let now = ContinuousClock.now
         if now - lastReply > .seconds(5) { finish("authorization", id: generation); return }
         guard channel >= 0, ready else { return }
@@ -324,15 +333,44 @@ final class FanSession {
         if result == "automatic" { uncertain = false }
         if result == "restoration" || (started && (status == "authorization" || status == "invalid")) { uncertain = true }
         started = false
+        wakePolicy.didRelease(success: result == "stopped" && !uncertain)
         if uncertain { status = "restoration"; onRestoreFailure?(); return }
+        if let request = wakePolicy.take() { resume(request); return }
         if result == "stopped", let next { begin(next); return }
         if ["stopped", "automatic", "sensor", "overheat", "modeLost", "targetRejected", "stalled", "rampTimeout", "write"].contains(status) {
-            draft.mode = .automatic
             minutes = 0
         }
     }
 
+    /// 只记住已确认的不限时会话，不把未应用的草稿、到期计划或故障状态带到唤醒后。
+    func suspend() {
+        guard !wakePolicy.sleeping else { return }
+        wakePolicy.suspend(active: busy || uncertain ? nil : active)
+        queued = nil
+        pending = nil
+        if connection != nil { disconnect() }
+    }
+
+    func wake() {
+        guard wakePolicy.sleeping else { return }
+        wakePolicy.wake()
+        // 唤醒时旧连接的停止应答可能还在主队列中，不把睡眠时长计入应答超时。
+        if connection != nil { lastReply = .now }
+        if let request = wakePolicy.take() { resume(request) }
+    }
+
+    private func resume(_ request: FanRequest) {
+        guard connection == nil, !uncertain, FanCompatibility.supported, FanAuthorization.installed else {
+            installed = false
+            status = "authorization"
+            return
+        }
+        // 重新获取系统目标并做完整热检查，不调用交互式安装，也不重试故障。
+        begin(request)
+    }
+
     func stop() {
+        wakePolicy.didRelease(success: false)
         queued = nil
         pending = nil
         if connection != nil { disconnect() }

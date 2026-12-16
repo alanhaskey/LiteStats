@@ -6,6 +6,13 @@ public struct ShelfFile: Identifiable, Codable, Sendable {
     public let id: UUID
     public let path: String
     fileprivate let bookmark: Data
+    // 老索引没有此字段。原书签始终保留，系统回收临时目录时仍可回退。
+    fileprivate var stagedURL: URL?
+    package var hasSnapshot: Bool { stagedURL != nil }
+    package var snapshot: URL? {
+        guard let stagedURL, FileManager.default.isReadableFile(atPath: stagedURL.path) else { return nil }
+        return stagedURL
+    }
     public var name: String { URL(fileURLWithPath: path).lastPathComponent }
 
     public init(_ url: URL) throws {
@@ -16,6 +23,10 @@ public struct ShelfFile: Identifiable, Codable, Sendable {
     }
 
     public func resolve() -> URL? {
+        snapshot ?? originalURL()
+    }
+
+    package func originalURL() -> URL? {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
                                  relativeTo: nil, bookmarkDataIsStale: &stale),
@@ -53,11 +64,13 @@ public final class WorkspaceStore {
     public static let maxImage = 24 * 1_048_576
     public static let maxBytes = 128 * 1_048_576
     private let root: URL
+    private let shelfCache: ShelfCache
     public private(set) var files: [ShelfFile]
     public private(set) var clips: [ClipRecord]
 
     public init(directory: URL) throws {
         root = directory
+        shelfCache = ShelfCache(store: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         func load<T: Decodable>(_ name: String) throws -> [T] {
@@ -67,6 +80,7 @@ public final class WorkspaceStore {
         }
         files = try load("shelf.plist")
         clips = try load("clips.plist")
+        shelfCache.cleanOrphans(keeping: Set(files.map(\.id)))
         // 回收崩溃时尚未提交索引的正文，只碰本模块自己命名的文件。
         let known = Set(clips.map(\.id))
         for url in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] where url.pathExtension == "clip" {
@@ -82,27 +96,50 @@ public final class WorkspaceStore {
         try encoder.encode(records).write(to: root.appendingPathComponent(name), options: .atomic)
     }
 
-    public func stage(_ urls: [URL]) throws {
-        let incoming = try urls.map(ShelfFile.init)
-        guard !incoming.isEmpty else { throw Failure.invalid }
-        var seen = Set(files.compactMap { $0.resolve()?.standardizedFileURL.path })
-        let updated = files + incoming.filter { seen.insert($0.path).inserted }
-        try save(updated, to: "shelf.plist")
-        files = updated
+    public func stage(_ urls: [URL]) throws { try stage(urls, protectTransient: true) }
+
+    package func stage(_ urls: [URL], protectTransient: Bool) throws {
+        guard !urls.isEmpty else { throw Failure.invalid }
+        var seen = Set(files.compactMap { $0.originalURL()?.standardizedFileURL.path })
+        var incoming: [ShelfFile] = []
+        do {
+            for url in urls {
+                var file = try ShelfFile(url)
+                guard seen.insert(file.path).inserted else { continue }
+                if protectTransient { file.stagedURL = try shelfCache.snapshot(url, id: file.id) }
+                incoming.append(file)
+            }
+            guard !incoming.isEmpty else { return }
+            let updated = files + incoming
+            try save(updated, to: "shelf.plist")
+            files = updated
+        } catch {
+            for file in incoming where file.hasSnapshot { shelfCache.discard(file.id) }
+            throw error
+        }
     }
 
-    public func removeFiles(_ ids: Set<UUID>) throws {
+    public func removeFiles(_ ids: Set<UUID>) throws { try removeFiles(ids, exported: false) }
+
+    private func removeFiles(_ ids: Set<UUID>, exported: Bool) throws {
+        let removed = files.filter { ids.contains($0.id) && $0.hasSnapshot }
         let updated = files.filter { !ids.contains($0.id) }
         try save(updated, to: "shelf.plist")
         files = updated
+        for file in removed {
+            if exported { shelfCache.retire(file.id) } else { shelfCache.discard(file.id) }
+        }
     }
 
     public func finishDrag(_ ids: Set<UUID>, accepted: Bool) throws {
         guard accepted else { return }
-        try removeFiles(ids)
+        try removeFiles(ids, exported: true)
     }
 
     private func payload(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".clip") }
+    package func imageURL(_ record: ClipRecord) -> URL? {
+        record.kind == .image ? payload(record.id) : nil
+    }
     public func content(_ record: ClipRecord) throws -> Data {
         try Data(contentsOf: payload(record.id), options: .mappedIfSafe)
     }
