@@ -286,7 +286,7 @@ struct SettingsView: View {
     }
 
     private static var version: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0"
         return "LiteStats \(short)"
     }
 
