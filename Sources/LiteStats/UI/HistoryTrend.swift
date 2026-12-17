@@ -3,10 +3,13 @@ import SwiftUI
 
 /// 悬浮只更新这个子视图。查询存储与应用排序只发生在显式选择后。
 struct HistoryTrend: View {
+    // macOS 常显滚动条会占据内容高度，给日期轴单独留出空间。
+    static let scrollbarSpace: CGFloat = 20
     let slots: [HistoryReport.Slot]
     let events: [LoadEvent]
     let metric: HistoryMetric
     let singleDay: Bool
+    let archived: Bool
     let selected: Date?
     let onSelect: (HistoryReport.Slot) -> Void
     @State private var hovered: Date?
@@ -14,23 +17,25 @@ struct HistoryTrend: View {
     private func label(_ slot: HistoryReport.Slot, full: Bool = false) -> String {
         let calendar = Calendar.current
         let date = slot.interval.start
-        let hour = calendar.component(.hour, from: date)
-        let short = singleDay ? String(format: "%02d", hour) : "\(calendar.component(.day, from: date))"
+        if !singleDay {
+            if full { return HistoryCalendar.dayTitle(date) }
+            return "\(calendar.component(.month, from: date))/\(calendar.component(.day, from: date))"
+        }
+        let short = String(format: "%02d", calendar.component(.hour, from: date))
         if !full { return short }
-        let title = HistoryChartData.tooltipTitle(label: short, date: date, isSingleDay: singleDay,
-                                                 language: LanguageStore.shared.current)
-        guard singleDay else { return title }
+        let title = HistoryChartData.tooltipTitle(label: short, date: date, isSingleDay: true)
         if slots.count > 24 { return title + " " + (calendar.timeZone.abbreviation(for: date) ?? "") }
         return title + String(format: "–%02d:00", calendar.component(.hour, from: slot.interval.end))
     }
 
     var body: some View {
-        let values = slots.map { metric.aggregate($0.hours) }
-        let peak = slots.indices.filter { !slots[$0].isEmpty }.max { values[$0] < values[$1] }
-        let maxValue = peak.map { values[$0] } ?? 0
+        let longRange = slots.count > 31
+        let values = slots.map { $0.bucket.map(metric.value(of:)) }
+        let peak = values.indices.compactMap { i in values[i].map { (index: i, value: $0) } }.max { $0.value < $1.value }
+        let maxValue = peak?.value ?? 0
         let limit = metric == .cpu ? min(1, max(0.1, ceil(maxValue * 10) / 10)) : max(1, maxValue)
         let active = hovered ?? selected
-        let index = slots.firstIndex { $0.id == active } ?? peak
+        let index = slots.firstIndex { $0.id == active } ?? peak?.index
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text((singleDay ? L("history.hourly") : L("history.daily")) + " · " + metric.title)
@@ -43,14 +48,16 @@ struct HistoryTrend: View {
                 if let index {
                     let slot = slots[index]
                     Text((active == nil ? L("history.highest") + "  " : "") + label(slot, full: true) + "   " +
-                         (slot.isEmpty ? L("history.noRecord") : metric.format(values[index])))
+                         (values[index].map(metric.format) ?? L("history.noRecord")))
                         .monospacedDigit().font(.system(size: 12, weight: .medium))
                 }
             }
             if peak == nil {
-                Text(L("history.noRecords")).foregroundStyle(.secondary).frame(maxWidth: .infinity).frame(height: 126)
+                Text(archived ? historyText("仅保留当日汇总，小时明细已过期。", "Only the daily summary remains. Hourly details have expired.")
+                              : L("history.noRecords"))
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity).frame(height: 126)
             } else {
-                HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .trailing, spacing: 0) {
                         Text(metric.format(limit))
                         Spacer()
@@ -63,124 +70,70 @@ struct HistoryTrend: View {
                         VStack(spacing: 0) {
                             Divider(); Spacer(); Divider(); Spacer(); Divider()
                         }.frame(height: 104).padding(.top, 6)
-                        HStack(alignment: .bottom, spacing: 0) {
-                            ForEach(slots.indices, id: \.self) { i in
-                                let slot = slots[i]
-                                let isActive = active == slot.id
-                                let high = i == peak && maxValue > 0
-                                let showLabel = slots.count <= 10 || i % (singleDay ? 3 : 4) == 0 || i == slots.count - 1
-                                Button { onSelect(slot) } label: {
-                                    VStack(spacing: 3) {
-                                        GeometryReader { geo in
-                                            let width = min(44, geo.size.width * 0.64)
-                                            let height = max(3, 104 * values[i] / limit)
-                                            ZStack(alignment: .bottom) {
-                                                if isActive {
-                                                    RoundedRectangle(cornerRadius: 5).fill(metric.color.opacity(0.13))
-                                                }
-                                                if slot.isEmpty {
-                                                    Capsule().fill(Color.secondary.opacity(0.35)).frame(width: min(8, width), height: 2)
-                                                } else {
-                                                    RoundedRectangle(cornerRadius: min(4, CGFloat(height) / 2))
-                                                        .fill(metric.color.opacity(isActive || high ? 1 : (selected == nil ? 0.66 : 0.33)))
-                                                        .frame(width: width, height: CGFloat(height))
-                                                }
-                                            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                                        }.frame(height: 110)
-                                        .overlay(alignment: .top) {
-                                            if events.contains(where: { $0.overlaps(slot.interval) }) {
-                                                Circle().fill(.orange).frame(width: 6, height: 6).offset(y: -3)
-                                            }
-                                        }
-                                        Text(showLabel ? label(slot) : " ")
-                                            .font(.system(size: 10, weight: isActive ? .bold : .regular))
-                                            .foregroundStyle(isActive ? Color.primary : .secondary).frame(height: 13)
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(.plain)
-                                .accessibilityLabel(label(slot, full: true) + " " + (slot.isEmpty ? L("history.noRecord") : metric.format(values[i])))
-                                .onHover { inside in
-                                    if inside { hovered = slot.id } else if hovered == slot.id { hovered = nil }
-                                }
-                            }
+                        GeometryReader { geo in
+                            let fit = geo.size.width / CGFloat(slots.count)
+                            let width = longRange ? max(20, fit) : fit
+                            ScrollView(.horizontal, showsIndicators: longRange) {
+                                LazyHStack(spacing: 0) {
+                                    ForEach(slots.indices, id: \.self) { i in
+                                        bar(at: i, value: values[i], limit: limit, width: width,
+                                            high: i == peak?.index && maxValue > 0, active: active == slots[i].id)
+                                    }
+                                }.frame(height: 126)
+                            }.defaultScrollAnchor(.trailing)
                         }
                     }
-                }.frame(height: 126)
+                }.frame(height: 126 + (longRange ? Self.scrollbarSpace : 0))
             }
             HStack(spacing: 5) {
-                if let index, !slots[index].isEmpty {
-                    let slot = slots[index]
-                    Text(L("history.recorded", historyDuration(slot.duration)))
+                if let index, let bucket = slots[index].bucket {
+                    Text(L("history.recorded", historyDuration(bucket.coveredSeconds)))
                     Text("·")
                     ForEach(HistoryMetric.allCases) { item in
-                        Text(item.title + " " + item.format(item.aggregate(slot.hours)))
+                        Text(item.title + " " + item.format(item.value(of: bucket)))
                     }
                 }
                 Spacer()
-                if peak != nil { Text(L(singleDay ? "history.clickHour" : "history.clickDay")) }
+                if archived && peak != nil {
+                    Text(historyText("部分小时明细已过期", "Some hourly details have expired"))
+                } else if peak != nil { Text(L(singleDay ? "history.clickHour" : "history.clickDay")) }
             }.font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
         }
         .padding(15).background(WindowLayout.card, in: RoundedRectangle(cornerRadius: 12))
     }
-}
 
-/// 仅打开日历时查询当前月份，不在常驻监控时计算热力图。
-struct HistoryCalendarPicker: View {
-    let store: HistoryStore
-    let date: Date
-    let metric: HistoryMetric
-    let choose: (Date) -> Void
-    @State private var month: Date
-    @State private var heat: [Date: Double] = [:]
-
-    init(store: HistoryStore, date: Date, metric: HistoryMetric, choose: @escaping (Date) -> Void) {
-        self.store = store
-        self.date = date
-        self.metric = metric
-        self.choose = choose
-        _month = State(initialValue: HistoryCalendar.startOfMonth(for: date))
-    }
-
-    var body: some View {
-        let peak = heat.values.max() ?? 0
-        VStack(spacing: 10) {
-            HStack {
-                Button { shift(-1) } label: { Image(systemName: "chevron.left") }
-                Spacer()
-                Text(HistoryCalendar.monthTitle(month)).fontWeight(.semibold)
-                Spacer()
-                Button { shift(1) } label: { Image(systemName: "chevron.right") }
-                    .disabled(HistoryCalendar.isCurrentMonth(month))
-            }.buttonStyle(.plain)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 7), spacing: 3) {
-                ForEach(HistoryCalendar.weekdaySymbols, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
-                ForEach(Array(HistoryCalendar.weeks(in: month).flatMap { $0 }.enumerated()), id: \.offset) { _, day in
-                    if let day {
-                        let value = heat[day]
-                        let ratio = peak > 0 ? (value ?? 0) / peak : 0
-                        Button { choose(day) } label: {
-                            Text("\(Calendar.current.component(.day, from: day))")
-                                .frame(maxWidth: .infinity).frame(height: 28)
-                                .background(metric.color.opacity(value == nil ? 0 : 0.1 + 0.52 * ratio), in: RoundedRectangle(cornerRadius: 5))
-                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Calendar.current.isDate(day, inSameDayAs: date) ? metric.color : .clear))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(day > Date()).help(value.map { metric.format($0) } ?? L("history.noRecord"))
-                    } else { Color.clear.frame(height: 28) }
+    private func bar(at index: Int, value: Double?, limit: Double, width: CGFloat, high: Bool, active: Bool) -> some View {
+        let slot = slots[index]
+        let barWidth = min(44, width * 0.64)
+        let stride = singleDay ? 3 : max(1, Int(ceil(60 / width)))
+        let showLabel = singleDay ? index % stride == 0
+            : index % stride == stride / 2 && index + stride / 2 < slots.count
+        return Button { onSelect(slot) } label: {
+            VStack(spacing: 3) {
+                ZStack(alignment: .bottom) {
+                    if active { RoundedRectangle(cornerRadius: 5).fill(metric.color.opacity(0.13)) }
+                    if let value {
+                        let height = max(3, 104 * value / limit)
+                        RoundedRectangle(cornerRadius: min(4, height / 2))
+                            .fill(metric.color.opacity(active || high ? 1 : (selected == nil ? 0.66 : 0.33)))
+                            .frame(width: barWidth, height: height)
+                    } else {
+                        Capsule().fill(Color.secondary.opacity(0.35)).frame(width: min(8, barWidth), height: 2)
+                    }
+                }.frame(width: width, height: 110, alignment: .bottom)
+                .overlay(alignment: .top) {
+                    if events.contains(where: { $0.overlaps(slot.interval) }) {
+                        Circle().fill(.orange).frame(width: 6, height: 6)
+                    }
                 }
-            }
-        }.padding(16).frame(width: 310)
-        .task(id: month) {
-            let start = month
-            guard let end = Calendar.current.date(byAdding: .month, value: 1, to: start) else { return }
-            let days = await Task.detached(priority: .userInitiated) { [store, metric] in
-                HistoryChartData.dailyTotals(hourly: store.summary(from: start, to: end).hourly, metric: metric)
-            }.value
-            guard !Task.isCancelled else { return }
-            heat = Dictionary(uniqueKeysWithValues: days.map { ($0.date, $0.total) })
+                Text(showLabel ? label(slot) : " ")
+                    .font(.system(size: 10, weight: active ? .bold : .regular))
+                    .foregroundStyle(active ? Color.primary : .secondary).fixedSize().frame(width: width, height: 13)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .accessibilityLabel(label(slot, full: true) + " " + (value.map(metric.format) ?? L("history.noRecord")))
+        .onHover { inside in
+            if inside { hovered = slot.id } else if hovered == slot.id { hovered = nil }
         }
-    }
-
-    private func shift(_ amount: Int) {
-        heat = [:]
-        month = Calendar.current.date(byAdding: .month, value: amount, to: month) ?? month
     }
 }

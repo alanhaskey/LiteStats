@@ -27,13 +27,14 @@ struct SettingsView: View {
     static let size = CGSize(width: 790, height: 628)
     enum Page: String, CaseIterable {
         case general = "section.general", notch = "settings.notch", tools = "tools.title"
-        case monitoring = "settings.monitor", about = "section.about"
+        case monitoring = "settings.monitor", ai = "settings.ai", about = "section.about"
         var icon: String {
             switch self {
             case .general: "slider.horizontal.3"
             case .notch: "macbook"
             case .tools: "square.grid.2x2"
             case .monitoring: "chart.xyaxis.line"
+            case .ai: "sparkles"
             case .about: "info.circle"
             }
         }
@@ -60,6 +61,7 @@ struct SettingsView: View {
                         case .notch: indicatorSection; displaySection
                         case .tools: if let workspace { toolSettings(workspace) }
                         case .monitoring: samplingSection; historySection
+                        case .ai: AISettingsView()
                         case .about: aboutSection
                         }
                     }.padding(24).frame(maxWidth: .infinity, alignment: .leading)

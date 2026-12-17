@@ -199,7 +199,7 @@ struct PanelRootView: View {
                         MetricsContent(service: service)
                     }
                 }
-                .frame(width: Theme.panelWidth, height: Theme.bodyHeight + Theme.toolsHeight, alignment: .top)
+                .frame(width: Theme.panelWidth, height: layout.bodyHeight / layout.contentScale, alignment: .top)
                 .scaleEffect(layout.contentScale, anchor: .topLeading)
                 .frame(width: layout.bodyRect.width, height: layout.bodyRect.height, alignment: .topLeading)
                 .offset(x: layout.bodyRect.minX, y: layout.bodyRect.minY)

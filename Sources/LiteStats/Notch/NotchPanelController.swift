@@ -7,7 +7,7 @@ import SwiftUI
 @Observable
 final class PanelPresentation {
     enum Page { case monitor, shelf, clipboard, fans }
-    var page: Page = .monitor { didSet { onPage?(page) } }
+    var page: Page = .monitor { didSet { if oldValue != page { onPage?(page) } } }
     var receiving = false
     var workspace: Workspace?
     var onPage: ((Page) -> Void)?
@@ -57,6 +57,7 @@ final class NotchPanelController {
 
     private(set) var state: State = .collapsed
     private(set) var layout: PanelLayout
+    var onPageLayout: ((PanelPresentation.Page) -> Void)?
     let presentation: PanelPresentation
 
     /// 展开/收起回调（用于切换采样频率）
@@ -117,6 +118,7 @@ final class NotchPanelController {
         presentation.workspace = workspace
         refreshShelfBadge()
         presentation.onPage = { [weak self] page in
+            self?.onPageLayout?(page)
             self?.panel.allowsTyping = page == .clipboard
             if page != .clipboard { self?.panel.makeFirstResponder(nil) }
         }
@@ -386,6 +388,8 @@ final class NotchPanelController {
             guard let self, event.window === self.panel else { return event }
             if self.state == .expanded, self.presentation.workspace != nil {
                 let top = self.panel.frame.height - event.locationInWindow.y
+                let aiStart = self.layout.bandHeight + (Theme.toolsHeight + Theme.bodyHeight - Theme.padding) * self.layout.contentScale
+                if top >= aiStart, !AIMonitor.shared.visible.isEmpty { return event }
                 if top >= self.layout.bandHeight && (self.presentation.page != .monitor || top < self.layout.bandHeight + Theme.toolsHeight * self.layout.contentScale) { return event }
             }
             self.handleClick()

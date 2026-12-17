@@ -7,6 +7,10 @@ enum Theme {
     static let panelWidth: CGFloat = 400
     /// 正文高度：与 `MetricsContent` 内各区块高度之和严格一致，避免裁切
     static let bodyHeight: CGFloat = 273
+    static let aiRowHeight: CGFloat = 20
+    static func monitorHeight(rows: Int) -> CGFloat {
+        bodyHeight + (rows > 0 ? 1 + sectionSpacing + CGFloat(rows) * (aiRowHeight + sectionSpacing) : 0)
+    }
     static let cornerRadius: CGFloat = 20
     static let tabCornerRadius: CGFloat = 10
     static let padding: CGFloat = 16

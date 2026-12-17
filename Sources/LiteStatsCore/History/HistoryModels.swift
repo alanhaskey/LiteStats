@@ -119,6 +119,23 @@ public struct AppUsage: Sendable, Equatable, Identifiable {
     }
 }
 
+/// 趋势图与同期比较的统一度量。只聚合真实记录，缺失的时段不构造桶。
+public struct HistoryBucket: Sendable, Equatable {
+    public let start: Date
+    public let coveredSeconds: TimeInterval
+    public let cpuSeconds: Double
+    public let memoryBytesAverage: Double
+    public let networkTotal: UInt64
+}
+
+extension HistoryBucket {
+    public init(hour: HourlyBucket) {
+        self.init(start: hour.hourStart, coveredSeconds: hour.coveredSeconds ?? 3600,
+                  cpuSeconds: hour.cpuSeconds, memoryBytesAverage: hour.memoryBytesAverage,
+                  networkTotal: hour.networkTotal)
+    }
+}
+
 // MARK: - 区间汇总
 
 /// 任意区间的汇总结果（今天 / 昨天 / 本周 / 本月 / 自定义区间都走这里）。
@@ -138,9 +155,17 @@ public struct UsageSummary: Sendable, Equatable {
     /// 实际记录到的总时长（秒），用于算平均值。应用没运行的时间不算在内。
     public let trackDuration: TimeInterval
 
+    /// 按本地自然日升序。整日使用永久日档，非整日只汇总区间内的小时明细。
+    public let daily: [HistoryBucket]
+
+    public var hasArchivedDays: Bool {
+        trackDuration > hourly.reduce(0) { $0 + ($1.coveredSeconds ?? 3600) } + 0.000_001
+    }
+
     public init(rangeStart: Date, rangeEnd: Date, networkIn: UInt64, networkOut: UInt64,
                 cpuSeconds: Double, gpuSeconds: Double, memoryBytesAverage: Double,
-                hourly: [HourlyBucket], apps: [AppUsage], trackDuration: TimeInterval) {
+                hourly: [HourlyBucket], apps: [AppUsage], trackDuration: TimeInterval,
+                daily: [HistoryBucket] = []) {
         self.rangeStart = rangeStart
         self.rangeEnd = rangeEnd
         self.networkIn = networkIn
@@ -151,6 +176,7 @@ public struct UsageSummary: Sendable, Equatable {
         self.hourly = hourly
         self.apps = apps
         self.trackDuration = trackDuration
+        self.daily = daily
     }
 
     public var networkTotal: UInt64 { networkIn &+ networkOut }

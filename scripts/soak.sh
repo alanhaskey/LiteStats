@@ -14,7 +14,7 @@ ITERATIONS="${2:-20000}"
 OUT="$(mktemp -d)/litestats-soak"
 
 echo "==> 编译（传感器层 + tools/soak/main.swift，单进程）"
-swiftc -O -module-cache-path "$(mktemp -d)" \
+swiftc -O -package-name LiteStats -module-cache-path "$(mktemp -d)" \
   -o "$OUT" \
   Sources/LiteStatsCore/*.swift tools/soak/main.swift \
   -framework IOKit -framework SystemConfiguration

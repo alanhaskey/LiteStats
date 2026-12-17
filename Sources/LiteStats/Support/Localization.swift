@@ -301,6 +301,7 @@ final class Localization {
         "interval.secondsFloat": Entry(zh: "%.1f 秒", en: "%.1f s"),
         "interval.secondsInt": Entry(zh: "%d 秒", en: "%d s"),
         "settings.notch": Entry(zh: "悬浮窗", en: "Panel"),
+        "settings.ai": Entry(zh: "AI 监控", en: "AI monitoring"),
         "settings.monitor": Entry(zh: "监控与历史", en: "Monitoring"),
         "settings.startup": Entry(zh: "启动与菜单栏", en: "Startup & menu bar"),
         "settings.previewTitle": Entry(zh: "刘海预览", en: "Notch preview"),
@@ -423,7 +424,7 @@ final class Localization {
         "history.noAppRecords": Entry(zh: "这段时间还没有按应用的记录", en: "No per-app data for this period"),
         "history.localStorage": Entry(zh: "本地存储 %@", en: "Local storage %@"),
         "history.clear": Entry(zh: "清空数据", en: "Clear data"),
-        "history.clearTitle": Entry(zh: "确定清空全部历史统计？", en: "Clear all history?"),
+        "history.clearTitle": Entry(zh: "确定清空系统历史统计？", en: "Clear system history?"),
         "history.clearConfirm": Entry(zh: "清空", en: "Clear"),
         "history.cancel": Entry(zh: "取消", en: "Cancel"),
         "history.clearMessage": Entry(

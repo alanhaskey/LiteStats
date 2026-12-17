@@ -59,11 +59,20 @@ macOS 14 or later, Apple Silicon.
 **Settings** let you choose which metric (if any) sits on each side of the notch, how wide those
 sides are, how often data refreshes, which display the panel uses, and whether to launch at login. On notched displays, adjust Indicator height in one-pixel steps in the panel settings. Reset returns both sides to the automatic height.
 
-**History** has a sidebar for the time range and for switching between Top apps and Load events. The report shows average CPU use, average memory and total traffic. Select a card to change the trend and app ranking, or click the date for a calendar heatmap. Comparisons use completed hours recorded in both periods.
+**History** switches between Top apps, Load events and AI usage without losing the selected dates. Click the date header or Custom dates. Select one day and apply, or choose a second date for an inclusive range across months or years. Both fields are editable. The sidebar offers Today, Yesterday, Last 7/30 days, This month and This year. System comparisons use completed, recorded hours shared with the previous equal-length period, falling back to matched days for archived data.
 
 - In Last 7 days or This month, click a day and then an hour to see which processes used resources. Choose Full day to clear the filter.
 - App rows show CPU time, sampled peak memory and total traffic. Per-app history is kept for 7 days by hour and 40 days by day. Missing hourly data is never estimated from daily totals.
 - Refresh with ⌘R or clear history at any time. Data stays on your Mac.
+
+### AI monitoring (optional, off by default)
+
+Enable **Settings → AI monitoring** and add Codex and/or DSH NEXT. Each tool gets a row you can rename, hide or reorder. Click a row for model details, comparisons and adaptive charts, including a rolling hour in five-minute bins. Today compares with yesterday up to the same local time. Month and year compare with the same point in the previous month or year.
+
+- **Local tokens**: imports supported JSONL and Zstandard sessions from `~/.codex/sessions`, `~/.codex/archived_sessions` and/or `~/.dsh/sessions`, then watches for writes and checks every 30 seconds as a fallback. No CC Switch, proxy or key required. Only add tools whose logs you agree to read. Logs may be incomplete; switching accounts within one tool mixes their usage.
+- **Optional balances**: for Codex, verify the HTTPS relay URL, select USD or CNY, and supply your own key in the app. It stays in Keychain. LiteStats reads `balance` from a Bearer GET to `{baseUrl}/user/balance` once a minute by default (also 30 seconds or 5 minutes). DSH NEXT can use an official API key for the same account at `https://api.deepseek.com/user/balance` without a plugin. Alternatively, use the [optional Host bridge](tools/dsh-balance/README.md) for minute updates with your DSH login. Both display the paid balance excluding grants. Plugin snapshots expire after 15 minutes. Disable the bridge separately inside DSH to stop it.
+- **Costs**: The panel estimates local usage at the currently configured rates per million new input, cached and output tokens. Enter a model name or `*` as fallback. Selected DeepSeek CNY [reference prices](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) are included as of Dec 17, 2026, without holiday adjustments. If rates are missing, the panel sums decreases between consecutive balance snapshots. Increases are ignored; other devices may contribute and simultaneous top-ups can mask spending. Neither is an itemized bill. A dash means insufficient data.
+- **Privacy**: usage, timestamps, model names, deduplication IDs, file checkpoints and balance samples are stored locally in `~/Library/Application Support/LiteStats/AI/` without additional encryption. No chat contents or code are retained. Hiding a row continues collection; disabling monitoring pauses it. Remove the account to delete LiteStats data and saved key for that tool. Source logs are not deleted and can be reimported. System history is cleared separately.
 
 ### Load events
 

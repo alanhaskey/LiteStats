@@ -3,12 +3,16 @@
 #
 #   ./scripts/build-app.sh            # release
 #   ./scripts/build-app.sh debug      # debug
+#   ./scripts/build-app.sh release --preview  # separate dist/AI-Preview build
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 CONFIG="${1:-release}"
 APP="$LITESTATS_ROOT/dist/LiteStats.app"
+if [[ "${2:-}" == "--preview" ]]; then
+  APP="$LITESTATS_ROOT/dist/AI-Preview/LiteStats.app"
+fi
 cd "$LITESTATS_ROOT"
 
 echo "==> 编译 ($CONFIG)"
@@ -33,6 +37,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 cp "$STAGE/LiteStatsFanHelper" "$APP/Contents/Helpers/LiteStatsFanHelper"
 cp "$BIN_DIR/LiteStats" "$APP/Contents/MacOS/LiteStats"
+cp -R "$LITESTATS_ROOT/Resources/AIIcons" "$APP/Contents/Resources/"
+# Ship as an opt-in local bundle. Building LiteStats never changes a DSH profile.
+mkdir -p "$APP/Contents/Resources/dsh-balance"
+for file in index.js cordis.patch.yml package.json README.md; do
+  cp "$LITESTATS_ROOT/tools/dsh-balance/$file" "$APP/Contents/Resources/dsh-balance/"
+done
 cp "$LITESTATS_ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 if [[ -f "$LITESTATS_ROOT/Resources/AppIcon.icns" ]]; then
   cp "$LITESTATS_ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"

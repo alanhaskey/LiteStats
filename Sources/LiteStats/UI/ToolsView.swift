@@ -32,7 +32,7 @@ struct ToolsView: View {
                 case .clipboard: ClipboardView(workspace: workspace)
                 case .fans: FanPlanView(service: service, session: workspace.fanSession)
                 }
-            }.frame(width: Theme.panelWidth, height: Theme.bodyHeight)
+            }.frame(width: Theme.panelWidth, height: presentation.page == .monitor ? Theme.monitorHeight(rows: AIMonitor.shared.visible.count) : Theme.bodyHeight)
         }.frame(width: Theme.panelWidth).foregroundStyle(.white)
         .onChange(of: workspace.shelfEnabled) { _, enabled in
             if !enabled, presentation.page == .shelf { presentation.page = .monitor }

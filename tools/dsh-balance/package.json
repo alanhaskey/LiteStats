@@ -1,0 +1,12 @@
+{
+  "name": "dsh-litestats-balance",
+  "version": "0.1.1",
+  "private": true,
+  "description": "将 DeepSeek 充值余额写入本机 Lite Stats 缓存（仅 macOS）",
+  "type": "module",
+  "os": ["darwin"],
+  "engines": { "dsh": "0.3.0-rc.3" },
+  "main": "index.js",
+  "files": ["index.js", "cordis.patch.yml"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

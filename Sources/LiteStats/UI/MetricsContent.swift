@@ -33,11 +33,13 @@ enum CoreGridLayout {
 /// 这样窗口 frame 与内容尺寸永远一致，不会出现裁切。
 struct MetricsContent: View {
     let service: MonitorService
+    var aiMonitor = AIMonitor.shared
 
     private var snap: SystemSnapshot? { service.snapshot }
 
     var body: some View {
         let _ = Localization.shared.resolved      // 订阅语言变化
+        let accounts = aiMonitor.visible
         VStack(spacing: Theme.sectionSpacing) {
             cpuHeader.frame(height: 58)
             Hairline()
@@ -55,9 +57,15 @@ struct MetricsContent: View {
                 Text(diskText).font(.system(size: 10)).foregroundStyle(Theme.label)
                     .lineLimit(1).minimumScaleFactor(0.78)
             }.frame(height: 18)
+            if !accounts.isEmpty {
+                Hairline()
+                ForEach(accounts) { account in
+                    AIMonitorRow(account: account, monitor: aiMonitor).frame(height: Theme.aiRowHeight)
+                }
+            }
         }
         .padding(Theme.padding)
-        .frame(width: Theme.panelWidth, height: Theme.bodyHeight, alignment: .top)
+        .frame(width: Theme.panelWidth, height: Theme.monitorHeight(rows: accounts.count), alignment: .top)
     }
 
     // MARK: - 网络信息（网卡 / IP / 网关）

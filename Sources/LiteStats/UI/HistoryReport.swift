@@ -31,11 +31,8 @@ enum HistoryChartData {
     }
 }
 
-enum HistorySelection: Hashable, Sendable {
-    case today
-    case last7Days
-    case thisMonth
-    case day(Date)
+@MainActor func historyText(_ zh: String, _ en: String) -> String {
+    Localization.shared.resolved == .chinese ? zh : en
 }
 
 /// 日历的纯计算部分（周一起始的 6×7 月网格）
@@ -63,7 +60,13 @@ enum HistoryCalendar {
     }
 
     @MainActor static func dayTitle(_ date: Date) -> String {
-        Localization.shared.dayTitle(date)
+        Localization.shared.dateFormatter("yMMMd").string(from: date)
+    }
+
+    @MainActor static func rangeTitle(_ range: DateInterval) -> String {
+        let last = range.end.addingTimeInterval(-1)
+        if calendar.isDate(range.start, inSameDayAs: last) { return dayTitle(range.start) }
+        return dayTitle(range.start) + " – " + dayTitle(last)
     }
 
     /// 返回 6 周 × 7 天，不属于本月的格子为 nil
@@ -87,46 +90,18 @@ enum HistoryCalendar {
     }
 }
 
-extension HistorySelection {
-    var singleDay: Bool {
-        switch self {
-        case .today, .day: true
-        case .last7Days, .thisMonth: false
-        }
-    }
-
-    var comparisonLabel: String {
-        switch self {
-        case .today, .day: L("history.previousDay")
-        case .last7Days: L("history.previousWeek")
-        case .thisMonth: L("history.previousMonth")
-        }
-    }
-
-    /// 单日图保留尚未采样的时段；按自然日走日历，夏令时有 23 或 25 格。
-    func range(now: Date, calendar: Calendar = .current) -> DateInterval {
-        let today = calendar.startOfDay(for: now)
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? now
-        switch self {
-        case .today: return DateInterval(start: today, end: tomorrow)
-        case .day(let date): return calendar.dateInterval(of: .day, for: date) ?? DateInterval(start: date, duration: 86400)
-        case .last7Days: return DateInterval(start: calendar.date(byAdding: .day, value: -6, to: today) ?? today, end: tomorrow)
-        case .thisMonth: return DateInterval(start: calendar.dateInterval(of: .month, for: today)?.start ?? today, end: tomorrow)
-        }
-    }
-}
-
 /// 只在历史窗口打开或切换范围时生成，不在采集热路径上保存第二份明细。
 struct HistoryReport: Sendable {
     struct Slot: Identifiable, Sendable {
         let interval: DateInterval
-        let hours: [HourlyBucket]
+        let bucket: HistoryBucket?
         var id: Date { interval.start }
-        var duration: Double { hours.reduce(0) { $0 + ($1.coveredSeconds ?? 3600) } }
-        var isEmpty: Bool { hours.isEmpty || duration <= 0 }
+        var isEmpty: Bool { bucket == nil }
     }
 
-    let range: DateInterval
+    let period: HistoryPeriod
+    var range: DateInterval { period.range }
+    var singleDay: Bool { period.dayCount == 1 }
     let summary: UsageSummary
     let slots: [Slot]
     let comparison: Comparison
@@ -134,54 +109,50 @@ struct HistoryReport: Sendable {
     var events: [LoadEvent]
 
     struct Comparison: Sendable {
-        var current: [HourlyBucket] = []
-        var previous: [HourlyBucket] = []
+        let current: [HistoryBucket]
+        let previous: [HistoryBucket]
+        let daily: Bool
     }
 
+    /// 只为坐标轴保留空位；没有记录的日期不产生数值。
     static func slots(hours: [HourlyBucket], range: DateInterval, singleDay: Bool,
-                      calendar: Calendar = .current) -> [Slot] {
-        let groups = Dictionary(grouping: hours) { singleDay ? $0.hourStart : calendar.startOfDay(for: $0.hourStart) }
+                      daily: [HistoryBucket] = [], calendar: Calendar = .current) -> [Slot] {
+        let buckets = singleDay ? hours.map(HistoryBucket.init(hour:)) : daily
+        let byStart = Dictionary(uniqueKeysWithValues: buckets.filter { $0.coveredSeconds > 0 }.map { ($0.start, $0) })
         var result: [Slot] = []
         var start = range.start
         while start < range.end {
-            guard let end = calendar.date(byAdding: singleDay ? .hour : .day, value: 1, to: start), end > start else { break }
-            result.append(Slot(interval: DateInterval(start: start, end: end), hours: groups[start] ?? []))
-            start = end
+            guard let interval = calendar.dateInterval(of: singleDay ? .hour : .day, for: start),
+                  interval.end > start else { break }
+            result.append(Slot(interval: interval, bucket: byStart[start]))
+            start = interval.end
         }
         return result
     }
 
-    /// 同比只配对两边都有记录、且已经结束的本地小时。月末没有对应日时跳过，
-    /// 不拿今天半小时的流量和昨天一整小时比，也不把停机时段当成零负载。
     static func compare(_ hours: [HourlyBucket], with previous: [HourlyBucket], selection: HistorySelection,
-                        now: Date, calendar: Calendar = .current) -> Comparison {
-        let byStart = Dictionary(grouping: previous, by: \.hourStart)
-        var used = Set<Date>()
-        var result = Comparison()
-        for hour in hours where hour.hourStart.addingTimeInterval(3600) <= now {
-            let date = hour.hourStart
-            guard let prior = calendar.date(byAdding: selection == .thisMonth ? .month : .day,
-                                            value: selection == .last7Days ? -7 : -1, to: date),
-                  selection != .thisMonth || calendar.component(.day, from: date) == calendar.component(.day, from: prior),
-                  calendar.component(.hour, from: date) == calendar.component(.hour, from: prior),
-                  let match = byStart[prior]?.first, (match.coveredSeconds ?? 3600) > 0,
-                  (hour.coveredSeconds ?? 3600) > 0, used.insert(prior).inserted else { continue }
-            result.current.append(hour)
-            result.previous.append(match)
-        }
-        return result
+                        now: Date, calendar: Calendar = .current) -> (current: [HourlyBucket], previous: [HourlyBucket]) {
+        HistoryPeriod(selection, now: now, calendar: calendar).matchedHours(hours, previous, now: now)
     }
 
     static func load(store: HistoryStore, selection: HistorySelection, now: Date = Date()) -> Self {
-        let range = selection.range(now: now)
+        let period = HistoryPeriod(selection, now: now)
+        let range = period.range
         let summary = store.summary(from: range.start, to: min(now, range.end))
-        let priorStart = Calendar.current.date(byAdding: selection == .thisMonth ? .month : .day,
-                                              value: selection == .last7Days ? -7 : -1, to: range.start) ?? range.start
-        let previous = store.summary(from: priorStart, to: range.start)
-        return Self(range: range, summary: summary,
-                    slots: slots(hours: summary.hourly, range: range, singleDay: selection.singleDay),
-                    comparison: compare(summary.hourly, with: previous.hourly, selection: selection, now: now),
-                    storageBytes: store.storageBytes, events: store.events(in: range))
+        let previous = store.summary(from: period.previous.start, to: period.previous.end)
+        // 若任一侧已归档，统一按完整自然日配对，不能用一天的总量比较一个小时。
+        let comparison: Comparison
+        if summary.hasArchivedDays || previous.hasArchivedDays {
+            let pairs = period.matchedDays(summary.daily, previous.daily, now: now)
+            comparison = Comparison(current: pairs.current, previous: pairs.previous, daily: true)
+        } else {
+            let pairs = compare(summary.hourly, with: previous.hourly, selection: selection, now: now)
+            comparison = Comparison(current: pairs.current.map(HistoryBucket.init(hour:)),
+                                    previous: pairs.previous.map(HistoryBucket.init(hour:)), daily: false)
+        }
+        return Self(period: period, summary: summary,
+                    slots: slots(hours: summary.hourly, range: range, singleDay: period.dayCount == 1, daily: summary.daily),
+                    comparison: comparison, storageBytes: store.storageBytes, events: store.events(in: range))
     }
 }
 
@@ -207,16 +178,30 @@ enum HistoryMetric: String, CaseIterable, Identifiable, Sendable {
     }
 
     func aggregate(_ hours: [HourlyBucket], cores: Int = Self.cores) -> Double {
-        if self == .network { return hours.reduce(0) { $0 + Double($1.networkTotal) } }
+        aggregate(hours.map(HistoryBucket.init(hour:)), cores: cores)
+    }
+
+    func aggregate(_ buckets: [HistoryBucket], cores: Int = Self.cores) -> Double {
         var integral = 0.0, duration = 0.0
-        for hour in hours {
-            let dt = hour.coveredSeconds ?? 3600
-            guard dt > 0 else { continue }
-            integral += self == .cpu ? hour.cpuSeconds : hour.memoryBytesAverage * dt
-            duration += dt
+        for bucket in buckets where bucket.coveredSeconds > 0 {
+            switch self {
+            case .cpu: integral += bucket.cpuSeconds
+            case .memory: integral += bucket.memoryBytesAverage * bucket.coveredSeconds
+            case .network: integral += Double(bucket.networkTotal)
+            }
+            duration += bucket.coveredSeconds
         }
+        if self == .network { return integral }
         guard duration > 0 else { return 0 }
         return self == .cpu ? min(1, integral / duration / Double(max(1, cores))) : integral / duration
+    }
+
+    func value(of bucket: HistoryBucket) -> Double {
+        switch self {
+        case .cpu: min(1, bucket.cpuSeconds / bucket.coveredSeconds / Double(Self.cores))
+        case .memory: bucket.memoryBytesAverage
+        case .network: Double(bucket.networkTotal)
+        }
     }
 
     func value(of summary: UsageSummary) -> Double {

@@ -944,3 +944,129 @@ struct HistoryEventTests {
         #expect(LoadEventJournal.files(in: URL(fileURLWithPath: reopened.storagePath)).isEmpty)
     }
 }
+
+@Suite("历史：自然日范围与等长对比")
+struct HistoryPeriodTests {
+    @Test func inclusiveEndpointsAndCrossYearPresets() {
+        let now = localDate(year: 2026, month: 1, day: 2, hour: 10)
+        let first = localDate(year: 2025, month: 12, day: 31, hour: 22)
+        let range = HistoryPeriod(.custom(start: now, end: first), now: now)
+        #expect(range.dayCount == 3)
+        #expect(range.range.start == localDate(year: 2025, month: 12, day: 31))
+        #expect(range.range.end == localDate(year: 2026, month: 1, day: 3))
+        #expect(range.previous.start == localDate(year: 2025, month: 12, day: 28))
+        #expect(range.previous.end == range.range.start)
+        #expect(HistorySelection.custom(start: first, end: now).range(now: now) == range.range)
+        #expect(HistorySelection.custom(start: first, end: first).range(now: now) == HistorySelection.day(first).range(now: now))
+        #expect(HistorySelection.yesterday.range(now: now).start == localDate(year: 2026, month: 1, day: 1))
+        #expect(HistoryPeriod(.last7Days, now: now).dayCount == 7)
+        #expect(HistoryPeriod(.last30Days, now: now).dayCount == 30)
+        #expect(HistorySelection.last30Days.range(now: now).start == localDate(year: 2025, month: 12, day: 4))
+        #expect(HistoryPeriod(.thisYear, now: now).dayCount == 2)
+        #expect(HistoryPeriod(.thisMonth, now: now).previous.start == localDate(year: 2025, month: 12, day: 30))
+        #expect(HistoryPeriod(.thisYear, now: localDate(year: 2024, month: 12, day: 31)).dayCount == 366)
+        #expect(HistoryPeriod(.thisMonth, now: localDate(year: 2024, month: 3, day: 31)).previous.start == localDate(year: 2024, month: 1, day: 30))
+    }
+
+    private func hour(_ start: Date, seconds: Double = 1) -> HourlyBucket {
+        HourlyBucket(hourStart: start, cpuSeconds: 0, gpuPercentAverage: 0, memoryBytesAverage: 0,
+                     networkIn: 0, networkOut: 0, sampleCount: 1, coveredSeconds: seconds)
+    }
+
+    @Test func hourComparisonSkipsUnfinishedGapsAndInvalidCoverageButKeepsZero() {
+        let now = localDate(year: 2026, month: 3, day: 2, hour: 13, minute: 10)
+        let period = HistoryPeriod(.thisMonth, now: now)
+        func current(_ h: Int) -> Date { localDate(year: 2026, month: 3, day: 2, hour: h) }
+        func prior(_ h: Int) -> Date { localDate(year: 2026, month: 2, day: 28, hour: h) }
+        let pairs = period.matchedHours([hour(current(9)), hour(current(10)), hour(current(11)),
+                                         hour(current(12), seconds: 0), hour(current(13))],
+                                        [hour(prior(9)), hour(prior(11), seconds: 0), hour(prior(12)), hour(prior(13))], now: now)
+        #expect(pairs.current == [hour(current(9))])
+        #expect(pairs.previous == [hour(prior(9))])
+    }
+
+    @Test func daylightSavingComparesLocalHoursOnlyOnce() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        func date(_ month: Int, _ day: Int, _ hour: Int) throws -> Date {
+            try #require(calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour)))
+        }
+        let spring = try date(3, 8, 12)
+        let fall = try date(11, 1, 12)
+        #expect(HistorySelection.today.range(now: spring, calendar: calendar).duration == 23 * 3600)
+        #expect(HistorySelection.today.range(now: fall, calendar: calendar).duration == 25 * 3600)
+        let next = try date(3, 9, 12)
+        let period = HistoryPeriod(.today, now: next, calendar: calendar)
+        #expect(period.previous.duration == 23 * 3600)
+        let pairs = try period.matchedHours([hour(date(3, 9, 2)), hour(date(3, 9, 3))], [hour(date(3, 8, 3))], now: next)
+        let validHour = try hour(date(3, 9, 3))
+        #expect(pairs.current == [validHour])
+        let repeated = try date(11, 1, 1)
+        let fallPairs = try HistoryPeriod(.today, now: fall, calendar: calendar).matchedHours(
+            [hour(repeated), hour(repeated.addingTimeInterval(3600))], [hour(date(10, 31, 1))], now: fall)
+        #expect(fallPairs.current.count == 1)
+    }
+
+    @Test func dayComparisonRequiresMatchingCompletedDays() {
+        let now = localDate(year: 2026, month: 1, day: 4, hour: 12)
+        let period = HistoryPeriod(.thisYear, now: now)
+        func day(_ offset: Int) -> HistoryBucket {
+            let date = Calendar.current.date(byAdding: .day, value: offset, to: period.range.start)!
+            return HistoryBucket(hour: hour(date))
+        }
+        let pairs = period.matchedDays([day(0), day(1), day(3)], [day(-4), day(-2), day(-1)], now: now)
+        #expect(pairs.current == [day(0)])
+        #expect(pairs.previous == [day(-4)])
+    }
+
+    @Test func archivedDaysAreSparseWeightedAndNeverInventHours() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeDirectory(directory) }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let old = try #require(calendar.date(byAdding: .day, value: -220, to: today))
+        let tomorrow = try #require(calendar.date(byAdding: .day, value: 1, to: today))
+        let store = try HistoryStore(directory: directory)
+        store.record(snapshot: makeSnapshot(at: old, memoryUsed: 100, download: 0, upload: 0), interval: 10)
+        store.record(snapshot: makeSnapshot(at: old.addingTimeInterval(7200), memoryUsed: 300, download: 0, upload: 0), interval: 30)
+        store.record(snapshot: makeSnapshot(at: today, memoryUsed: 500), interval: 10)
+        store.flush()
+        store.record(snapshot: makeSnapshot(at: today.addingTimeInterval(60), memoryUsed: 500), interval: 10)
+        func verify(_ reader: HistoryStore) {
+            let summary = reader.summary(from: old, to: tomorrow)
+            #expect(summary.hasArchivedDays)
+            #expect(summary.daily.map(\.start) == [old, today])
+            #expect(summary.daily.map(\.coveredSeconds) == [40, 20])
+            #expect(summary.daily.map(\.networkTotal) == [0, 30_000])
+            #expect(summary.daily.map(\.memoryBytesAverage) == [250, 500])
+            #expect(summary.networkTotal == 30_000)
+            #expect(summary.trackDuration == 60)
+            #expect(summary.hourly.map(\.hourStart) == [today])
+            #expect(reader.summary(from: old, to: old.addingTimeInterval(3600)).daily.isEmpty)
+            #expect(reader.summary(from: today, to: tomorrow).hasArchivedDays == false)
+        }
+        verify(store)
+        store.flush()
+        verify(try HistoryStore(directory: directory))
+    }
+
+    @Test func partialHourRetentionBoundaryUsesFullDayExactlyOnce() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { removeDirectory(directory) }
+        let store = try HistoryStore(directory: directory)
+        let day = Calendar.current.startOfDay(for: Date())
+        let noon = day.addingTimeInterval(12 * 3600)
+        store.record(snapshot: makeSnapshot(at: day.addingTimeInterval(3600)), interval: 10)
+        store.record(snapshot: makeSnapshot(at: noon.addingTimeInterval(3600)), interval: 20)
+        store.flush()
+        store.pruneForTesting(now: noon.addingTimeInterval(Double(HistoryStore.hourRetentionDays) * 86400))
+        store.flush()
+        let range = HistorySelection.day(day).range(now: day)
+        let summary = store.summary(from: range.start, to: range.end)
+        #expect(summary.hourly.count == 1)
+        #expect(summary.hasArchivedDays)
+        #expect(summary.trackDuration == 30)
+        #expect(summary.daily.map(\.networkTotal) == [45_000])
+        #expect(summary.networkTotal == 45_000)
+    }
+}

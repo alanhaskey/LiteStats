@@ -362,6 +362,7 @@ enum SelfTest {
         // MARK: 8. 历史统计
 
         verifyHistory(service: dataService)
+        verifyAI(service: dataService, geometry: geometry)
 
         print("=== 自检结果：\(checkCount - failures.count)/\(checkCount) 通过 ===")
         if !failures.isEmpty {
@@ -1653,6 +1654,67 @@ enum SelfTest {
 
     private static func pump(_ seconds: TimeInterval) {
         RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    // No real logs, network requests, user settings or Keychain items in this fixture.
+    private static func verifyAI(service: MonitorService, geometry: ScreenGeometry) {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date(), day = HistorySelection.today.range(now: now)
+        var codex = AIAccount(tool: .codex), dsh = AIAccount(tool: .dsh)
+        codex.checkBalance = true; dsh.checkBalance = true
+        codex.currency = "CNY"
+        check("DSH 官方余额地址固定", !dsh.usesPlugin && dsh.keyEndpoint == "https://api.deepseek.com")
+        var legacy = dsh
+        legacy.useOfficialAPI = nil
+        let saved = try? JSONEncoder().encode(legacy)
+        let old = saved.flatMap { try? JSONDecoder().decode(AIAccount.self, from: $0) }
+        check("旧 DSH 设置沿用插件", old?.usesPlugin == true)
+        codex.rates = ["*": AIPrice(input: 4, cached: 1, output: 12)]
+        do {
+            let db = try AIUsageStore(directory: directory)
+            var events: [AIUsageEvent] = []
+            for n in 0..<15 {
+                let model = n % 3 == 0 ? "Model A" : "Model B"
+                let date = day.start.addingTimeInterval(Double(n) * 3600)
+                events.append(AIUsageEvent(id: String(n), tool: "codex", model: model, date: date,
+                    input: Int64(7_000 * n), output: Int64((n % 4) * 5_000), cached: 23_000))
+            }
+            try db.insert(events)
+            let report = try db.report(tool: "codex", range: day, rates: codex.rates, deepSeek: false)
+            let unpriced = try db.report(tool: "codex", range: day, rates: [:], deepSeek: false)
+            let a = AISummary(today: unpriced.total, balance: AIBalance(amount: 86, currency: "CNY", date: now), sampledSpend: Decimal(362) / 100)
+            check("面板消费去掉符号与估算前缀", codex.money(a.panelSpend) == "¥3.62" && dsh.money(report.total.estimate) == "¥4.54")
+            let b = AISummary(today: report.total, balance: AIBalance(amount: 32, currency: "CNY", date: now))
+            let monitor = AIMonitor(collector: AICollector(directory: directory), accounts: [codex, dsh], summaries: [codex.id: a, dsh.id: b])
+            let base = AppDelegate.standardLayout(geometry: geometry)
+            let extended = AppDelegate.standardLayout(geometry: geometry, aiRows: monitor.visible.count)
+            check("AI 两行扩展正文，不改变收起态", extended.bodyHeight > base.bodyHeight && extended.collapsedFrame == base.collapsedFrame)
+            let metrics = MetricsContent(service: service, aiMonitor: monitor).foregroundStyle(.white).background(Color.black)
+            let history = AIHistoryView(range: day, initialAccountID: codex.id, selection: .today, monitor: monitor)
+                .frame(width: 720, height: 590).background(WindowLayout.canvas)
+            func render<V: View>(_ view: V, _ label: String) {
+                let content = NSHostingView(rootView: view)
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: content.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+                window.contentView = content
+                pump(0.35)
+                content.layoutSubtreeIfNeeded()
+                guard let image = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { check(label, false); return }
+                content.cacheDisplay(in: content.bounds, to: image)
+                check(label, image.pixelsWide >= 400 && image.pixelsHigh >= 300 && maxAlpha(image) > 200)
+                dump(image, suffix: label)
+            }
+            render(metrics, "ai-panel")
+            render(history, "ai-history")
+            let settings = VStack(alignment: .leading, spacing: 24) { AISettingsView(monitor: monitor) }
+                .padding(24).frame(width: 596).background(WindowLayout.canvas).toggleStyle(.switch)
+            render(settings, "ai-settings")
+            render(AIAccountEditor(initial: dsh).background(WindowLayout.canvas), "ai-account")
+            let store = try HistoryStore(directory: directory.appending(path: "History"))
+            let quarter = HistorySelection.custom(start: Calendar.current.date(byAdding: .month, value: -3, to: now)!, end: now)
+            let picker = HistoryCalendarPicker(store: store, range: quarter.range(now: now), metric: nil) { _ in }
+            render(picker.frame(width: 400, height: 450).background(WindowLayout.canvas), "history-range")
+        } catch { check("AI 离屏渲染", false, error.localizedDescription) }
     }
 
     private static func dumpPathArgument() -> String? {

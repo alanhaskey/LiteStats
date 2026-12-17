@@ -24,9 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 默认布局（尺寸取自 Theme，保证窗口 frame 与 SwiftUI 内容一致）
     static func standardLayout(geometry: ScreenGeometry,
-                               preferences: Preferences? = nil) -> PanelLayout {
+                               preferences: Preferences? = nil, aiRows: Int = 0) -> PanelLayout {
         var layout = PanelLayout(geometry: geometry)
-        let baseHeight = Theme.bodyHeight + Theme.toolsHeight
+        let baseHeight = Theme.monitorHeight(rows: aiRows) + Theme.toolsHeight
         let availableWidth = 2 * min(geometry.anchorX - geometry.screenFrame.minX, geometry.screenFrame.maxX - geometry.anchorX)
         let availableHeight = geometry.screenTop - geometry.menuBarHeight - geometry.visibleFrame.minY
         let scale = min(CGFloat(preferences?.panelScale ?? 1), max(1, availableWidth) / Theme.panelWidth,
@@ -68,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let service = MonitorService()
         applySamplingIntervals(prefs: prefs, service: service)
         self.service = service
+        AIMonitor.shared.onLayout = { [weak self] in self?.rebuildPanels() }
+        AIMonitor.shared.openHistory = { [weak self] id in self?.showHistory(account: id) }
+        AIMonitor.shared.start()
 
         rebuildPanels()
 
@@ -83,7 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         service.onSystemSleep = { [weak self] in self?.workspace?.suspendFanControl() }
-        service.onSystemWake = { [weak self] in self?.workspace?.resumeFanControl() }
+        service.onSystemWake = { [weak self] in
+            self?.workspace?.resumeFanControl()
+            if AIMonitor.shared.enabled { AIMonitor.shared.refresh() }
+        }
         service.onSuspend = { [weak self] in
             self?.historyStore?.interruptEvent()
             self?.historyWindow?.eventUpdates.sample(active: false, now: Date())
@@ -168,7 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         for geometry in geometries {
-            let layout = Self.standardLayout(geometry: geometry, preferences: prefs)
+            let monitor = panels[geometry.displayID]?.presentation.page ?? .monitor
+            let layout = Self.standardLayout(geometry: geometry, preferences: prefs,
+                                             aiRows: monitor == .monitor ? AIMonitor.shared.visible.count : 0)
             if let existing = panels[geometry.displayID] {
                 existing.applyLayout(layout)
                 existing.applyIndicators(left: prefs.leftIndicator, right: prefs.rightIndicator)
@@ -177,6 +185,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let displayID = geometry.displayID
                 panel.onStateChanged = { [weak self] state in
                     MainActor.assumeIsolated { self?.panelStateChanged(displayID: displayID, state: state) }
+                }
+                panel.onPageLayout = { [weak panel, weak prefs] page in
+                    guard let panel, let prefs, !AIMonitor.shared.visible.isEmpty else { return }
+                    panel.applyLayout(Self.standardLayout(geometry: panel.layout.geometry, preferences: prefs,
+                        aiRows: page == .monitor ? AIMonitor.shared.visible.count : 0))
                 }
                 panel.applyIndicators(left: prefs.leftIndicator, right: prefs.rightIndicator)
                 panel.start()
@@ -289,7 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showHistory() {
+    private func showHistory(account: UUID? = nil) {
         // 没初始化成功就先再试一次（比如刚才目录暂时不可写）
         if historyStore == nil { startHistory() }
 
@@ -306,15 +319,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: L("alert.retry"))
             alert.addButton(withTitle: L("alert.close"))
             if alert.runModal() == .alertFirstButtonReturn {
-                showHistory()          // 重试一次（用户手动触发，不会自动循环）
+                showHistory(account: account)          // 重试一次（用户手动触发，不会自动循环）
             }
             return
         }
         if let existing = historyWindow {
+            if let account { NotificationCenter.default.post(name: Notification.Name("LiteStats.showAIHistory"), object: account) }
             existing.present()
             return
         }
-        let controller = HistoryWindowController(store: store)
+        let controller = HistoryWindowController(store: store, initialAIAccountID: account)
         controller.onClose = { [weak self] in self?.historyWindow = nil }
         historyWindow = controller
         controller.present()

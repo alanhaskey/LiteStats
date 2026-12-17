@@ -33,7 +33,9 @@ public final class HistoryStore: @unchecked Sendable {
     public static let appHourRetentionDays = 7
     /// 按应用的天级汇总保留 40 天，覆盖本月。
     public static let appDayRetentionDays = 40
-    /// 天级汇总永久保留（一年 365 行 × 64 字节 ≈ 23 KB，没必要清）。
+    /// 系统日汇总永久保留，事件另有期限和容量上限。
+    public static let eventRetentionDays = Int(LoadEventJournal.lifetime / 86400)
+    public static let eventLimit = LoadEventJournal.limit
 
     private static let hourRetention: TimeInterval = Double(hourRetentionDays) * 86400
     private static let appHourRetention: TimeInterval = Double(appHourRetentionDays) * 86400
@@ -100,6 +102,19 @@ public final class HistoryStore: @unchecked Sendable {
         /// 不能拿它当覆盖范围（否则"刚采了 30 秒"会落在查询窗口之外）。
         var firstSampleAt: Date?
         var lastSampleAt: Date?
+
+        var record: BucketRecord {
+            var record = BucketRecord()
+            record.start = Int64(start.timeIntervalSince1970)
+            record.cpuSeconds = cpuSeconds
+            record.gpuSeconds = gpuSeconds
+            record.memoryByteSeconds = memoryByteSeconds
+            record.networkIn = networkIn
+            record.networkOut = networkOut
+            record.coveredSeconds = coveredSeconds
+            record.sampleCount = sampleCount
+            return record
+        }
 
         mutating func add(cpuSeconds: Double, gpuSeconds: Double, memoryByteSeconds: Double,
                           networkIn: UInt64, networkOut: UInt64, dt: Double, temperature: Double?,
@@ -172,36 +187,6 @@ public final class HistoryStore: @unchecked Sendable {
         let generation: UInt64
         let kind: FileKind
         let payload: DiskPayload
-    }
-
-    /// 区间汇总的中间结果。
-    private struct Totals {
-        var cpuSeconds: Double = 0
-        var gpuSeconds: Double = 0
-        var memoryByteSeconds: Double = 0
-        var networkIn: UInt64 = 0
-        var networkOut: UInt64 = 0
-        var coveredSeconds: Double = 0
-        var sampleCount: Int = 0
-
-        mutating func add(cpuSeconds: Double, gpuSeconds: Double, memoryByteSeconds: Double,
-                          networkIn: UInt64, networkOut: UInt64,
-                          coveredSeconds: Double, sampleCount: Int, weight: Double) {
-            self.cpuSeconds += cpuSeconds * weight
-            self.gpuSeconds += gpuSeconds * weight
-            self.memoryByteSeconds += memoryByteSeconds * weight
-            self.networkIn &+= HistoryStore.scaledBytes(networkIn, weight: weight)
-            self.networkOut &+= HistoryStore.scaledBytes(networkOut, weight: weight)
-            self.coveredSeconds += coveredSeconds * weight
-            self.sampleCount += sampleCount
-        }
-
-        var memoryBytesAverage: Double {
-            coveredSeconds > 0 ? memoryByteSeconds / coveredSeconds : 0
-        }
-        var gpuPercentAverage: Double {
-            coveredSeconds > 0 ? min(max(gpuSeconds / coveredSeconds, 0), 1) : 0
-        }
     }
 
     // MARK: - 生命周期
@@ -361,15 +346,7 @@ public final class HistoryStore: @unchecked Sendable {
 
     private func sealHourLocked() {
         guard let accumulator = liveHour else { return }
-        var record = BucketRecord()
-        record.start = Int64(accumulator.start.timeIntervalSince1970)
-        record.cpuSeconds = accumulator.cpuSeconds
-        record.gpuSeconds = accumulator.gpuSeconds
-        record.memoryByteSeconds = accumulator.memoryByteSeconds
-        record.networkIn = accumulator.networkIn
-        record.networkOut = accumulator.networkOut
-        record.coveredSeconds = accumulator.coveredSeconds
-        record.sampleCount = accumulator.sampleCount
+        let record = accumulator.record
         liveHour = nil
         mergeBucketLocked(record, into: &hourRecords)
         scheduleLocked(.hours, .append(HistoryFileCodec.encodeRecords([record]) { $0.encoded() }))
@@ -377,15 +354,7 @@ public final class HistoryStore: @unchecked Sendable {
 
     private func sealDayLocked() {
         guard let accumulator = liveDay else { return }
-        var record = BucketRecord()
-        record.start = Int64(accumulator.start.timeIntervalSince1970)
-        record.cpuSeconds = accumulator.cpuSeconds
-        record.gpuSeconds = accumulator.gpuSeconds
-        record.memoryByteSeconds = accumulator.memoryByteSeconds
-        record.networkIn = accumulator.networkIn
-        record.networkOut = accumulator.networkOut
-        record.coveredSeconds = accumulator.coveredSeconds
-        record.sampleCount = accumulator.sampleCount
+        let record = accumulator.record
         liveDay = nil
         mergeBucketLocked(record, into: &dayRecords)
         scheduleLocked(.days, .append(HistoryFileCodec.encodeRecords([record]) { $0.encoded() }))
@@ -431,8 +400,7 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     private func mergeBucketLocked(_ record: BucketRecord, into storage: inout [BucketRecord]) {
-        // 查询与清理都以首条记录为最早时间。时钟回拨或补录时也要维持有序，
-        // 否则首条之前的小时会与日汇总重复计入。正常的顺序追加仍为 O(1)。
+        // 清理以首条记录为最早时间。时钟回拨或补录时也要维持有序，正常的顺序追加仍为 O(1)。
         guard let last = storage.last, record.start <= last.start else {
             storage.append(record)
             return
@@ -549,75 +517,45 @@ public final class HistoryStore: @unchecked Sendable {
         let toEpoch = to.timeIntervalSince1970
         guard toEpoch > fromEpoch else { return .empty(from: from, to: to) }
 
-        var totals = Totals()
-        var hourlyTotals: [Int64: Totals] = [:]
-
-        func addToHour(_ key: Int64, _ record: (cpu: Double, gpu: Double, memBytes: Double,
-                                                netIn: UInt64, netOut: UInt64,
-                                                covered: Double, samples: Int), weight: Double) {
-            hourlyTotals[key, default: Totals()].add(
-                cpuSeconds: record.cpu, gpuSeconds: record.gpu,
-                memoryByteSeconds: record.memBytes,
-                networkIn: record.netIn, networkOut: record.netOut,
-                coveredSeconds: record.covered, sampleCount: record.samples, weight: weight)
-        }
-
-        // 1) 未封口的当前小时：它只覆盖了 [start, start+covered) 这一小段，
-        //    不能再按整小时打折（否则"刚记了 30 秒"会被算成 1/120）。
-        if let live = liveHour, liveOverlaps(live, fromEpoch: fromEpoch, toEpoch: toEpoch) {
-            let values = (cpu: live.cpuSeconds, gpu: live.gpuSeconds,
-                          memBytes: live.memoryByteSeconds,
-                          netIn: live.networkIn, netOut: live.networkOut,
-                          covered: live.coveredSeconds, samples: Int(live.sampleCount))
-            totals.add(cpuSeconds: values.cpu, gpuSeconds: values.gpu,
-                       memoryByteSeconds: values.memBytes,
-                       networkIn: values.netIn, networkOut: values.netOut,
-                       coveredSeconds: values.covered, sampleCount: values.samples, weight: 1)
-            addToHour(hourKey(forEpoch: live.start.timeIntervalSince1970), values, weight: 1)
-        }
-
-        // 2) 已封口的小时桶（除了上面那个未封口的当前小时，其余全部来自这里）。
-        //
-        // ⚠️ 小时桶**整桶计入，不再按重叠比例折算**：折算的前提是"更细的分钟明细会补上边界"，
-        // 而分钟明细已停写 —— 再折算就会把"只在 11:00:00 采过两拍"的那个小时按 50% 计，
-        // 反而失真。代价是跨天窗口的开头最多差 1 小时（"今天"视图的窗口边界在整点，不受影响）。
-        for record in hourRecords {
+        // 小时与日档独立写入，同一自然日只能选一层计入总量。小时仍保留给下钻和同期比较。
+        var hourlyTotals: [Date: BucketRecord] = [:]
+        for record in hourRecords where record.coveredSeconds > 0 {
             guard Double(record.start) < toEpoch, Double(record.start) + 3600 > fromEpoch else { continue }
-            let start = hourStart(ofEpoch: Double(record.start))
-            let end = start + hourDuration(ofEpoch: Double(record.start))
-            let (overlaps, _) = Self.overlap(start: start, duration: end - start,
-                                             from: fromEpoch, to: toEpoch)
-            guard overlaps else { continue }
-            let weight: Double = 1
-            let values = (cpu: record.cpuSeconds, gpu: record.gpuSeconds,
-                          memBytes: record.memoryByteSeconds,
-                          netIn: record.networkIn, netOut: record.networkOut,
-                          covered: record.coveredSeconds, samples: Int(record.sampleCount))
-            totals.add(cpuSeconds: values.cpu, gpuSeconds: values.gpu,
-                       memoryByteSeconds: values.memBytes,
-                       networkIn: values.netIn, networkOut: values.netOut,
-                       coveredSeconds: values.covered, sampleCount: values.samples, weight: weight)
-            addToHour(hourKey(forEpoch: Double(record.start)), values, weight: weight)
+            let start = bucketStart(Date(timeIntervalSince1970: Double(record.start)), component: .hour)
+            guard start < to, start.addingTimeInterval(3600) > from else { continue }
+            hourlyTotals[start, default: BucketRecord()].merge(record)
+        }
+        if let live = liveHour, live.coveredSeconds > 0, liveOverlaps(live, fromEpoch: fromEpoch, toEpoch: toEpoch) {
+            hourlyTotals[live.start, default: BucketRecord()].merge(live.record)
         }
 
-        // 4) 天级：只取"小时明细完全覆盖不到"的那一段（180 天以前）。
-        let hourCoverEnd = hourRecords.first.map { Double($0.start) }
-        for record in dayRecords {
-            guard Double(record.start) < toEpoch, Double(record.start) + 2 * 86400 > fromEpoch else { continue }
-            let start = dayStart(ofEpoch: Double(record.start))
-            let end = start + dayDuration(ofEpoch: Double(record.start))
-            if let hourCoverEnd, end > hourCoverEnd { continue }
-            let (overlaps, weight) = Self.overlap(start: start, duration: end - start,
-                                                  from: fromEpoch, to: toEpoch)
-            guard overlaps else { continue }
-            totals.add(cpuSeconds: record.cpuSeconds, gpuSeconds: record.gpuSeconds,
-                       memoryByteSeconds: record.memoryByteSeconds,
-                       networkIn: record.networkIn, networkOut: record.networkOut,
-                       coveredSeconds: record.coveredSeconds,
-                       sampleCount: Int(record.sampleCount), weight: weight)
+        var dailyTotals: [Date: BucketRecord] = [:]
+        for (start, record) in hourlyTotals {
+            dailyTotals[calendar.startOfDay(for: start), default: BucketRecord()].merge(record)
+        }
+        // 180 天边界可能只剩半天的小时，即使有小时也要优先读完整日档。
+        // 反过来，查询某个小时绝不能把全天数据按比例拆给它。
+        var fullDays: [Date: BucketRecord] = [:]
+        func addDay(_ record: BucketRecord) {
+            guard record.coveredSeconds > 0, Double(record.start) >= fromEpoch, Double(record.start) < toEpoch,
+                  let day = calendar.dateInterval(of: .day, for: Date(timeIntervalSince1970: Double(record.start))),
+                  day.start >= from, day.end <= to else { return }
+            fullDays[day.start, default: BucketRecord()].merge(record)
+        }
+        for record in dayRecords { addDay(record) }
+        if let liveDay { addDay(liveDay.record) }
+        dailyTotals.merge(fullDays) { hours, day in
+            day.coveredSeconds >= hours.coveredSeconds - 0.000_001 ? day : hours
+        }
+        var totals = BucketRecord()
+        let daily = dailyTotals.sorted { $0.key < $1.key }.map { start, value in
+            totals.merge(value)
+            return HistoryBucket(start: start, coveredSeconds: value.coveredSeconds, cpuSeconds: value.cpuSeconds,
+                                 memoryBytesAverage: value.memoryByteSeconds / value.coveredSeconds,
+                                 networkTotal: value.networkIn &+ value.networkOut)
         }
 
-        // 5) 按应用：小时明细（7 天）+ 天明细（40 天），禁止用每日数据推算某个小时。
+        // 按应用：小时明细（7 天）+ 天明细（40 天），禁止用每日数据推算某个小时。
         var appTotals: [String: (cpu: Double, netIn: UInt64, netOut: UInt64,
                                  peakMemory: UInt64, samples: Int)] = [:]
         let firstAppHour = min(appHourRecords.keys.min().map { Double($0) } ?? .infinity,
@@ -676,21 +614,21 @@ public final class HistoryStore: @unchecked Sendable {
         }
 
         let hourly = hourlyTotals.map { key, value in
-            HourlyBucket(hourStart: Date(timeIntervalSince1970: Double(key)),
+            HourlyBucket(hourStart: key,
                          cpuSeconds: value.cpuSeconds,
-                         gpuPercentAverage: value.gpuPercentAverage,
-                         memoryBytesAverage: value.memoryBytesAverage,
+                         gpuPercentAverage: min(1, max(0, value.gpuSeconds / value.coveredSeconds)),
+                         memoryBytesAverage: value.memoryByteSeconds / value.coveredSeconds,
                          networkIn: value.networkIn,
                          networkOut: value.networkOut,
-                         sampleCount: value.sampleCount, coveredSeconds: value.coveredSeconds)
+                         sampleCount: Int(value.sampleCount), coveredSeconds: value.coveredSeconds)
         }.sorted { $0.hourStart < $1.hourStart }
 
         return UsageSummary(rangeStart: from, rangeEnd: to,
                             networkIn: totals.networkIn, networkOut: totals.networkOut,
                             cpuSeconds: totals.cpuSeconds, gpuSeconds: totals.gpuSeconds,
-                            memoryBytesAverage: totals.memoryBytesAverage,
+                            memoryBytesAverage: totals.coveredSeconds > 0 ? totals.memoryByteSeconds / totals.coveredSeconds : 0,
                             hourly: hourly, apps: apps,
-                            trackDuration: totals.coveredSeconds)
+                            trackDuration: totals.coveredSeconds, daily: daily)
     }
 
     /// 未封口累加器是否落在查询区间内。它只覆盖 [start, start+covered)，所以"整条算进去"即可。
@@ -819,18 +757,14 @@ public final class HistoryStore: @unchecked Sendable {
         }
         lock.unlock()
 
-        for op in ops where op.generation == currentGeneration {
-            switch op.payload {
-            case .append(let data):
-                do { try Self.append(data, to: op.kind.url(in: directory)) } catch { Self.log(error) }
-            case .rewriteAll:
-                // ⚠️ 名字表是"只追加"的，它的 rewritePayloadLocked 返回空 Data。
-                // 如果在这里照常写下去，一次压缩/清理就会把整张名字表清空
-                // —— 表现为重启后所有应用的 path 全丢（名字还在，路径没了）。
-                if op.kind == .appNames { continue }
-                guard let data = rewrites[op.kind] else { continue }
-                do { try data.write(to: op.kind.url(in: directory), options: .atomic) } catch { Self.log(error) }
-            }
+        // 快照已包含这一批中同一文件的全部追加（包括清理之后的封口）。
+        // 再执行一次 append 会导致重启后边界小时被重复计入。
+        for (kind, data) in rewrites where kind != .appNames {
+            do { try data.write(to: kind.url(in: directory), options: .atomic) } catch { Self.log(error) }
+        }
+        for op in ops where op.generation == currentGeneration && rewrites[op.kind] == nil {
+            guard case .append(let data) = op.payload else { continue }
+            do { try Self.append(data, to: op.kind.url(in: directory)) } catch { Self.log(error) }
         }
     }
 
@@ -907,10 +841,6 @@ public final class HistoryStore: @unchecked Sendable {
 
     private func bucketStart(_ date: Date, component: Calendar.Component) -> Date {
         calendar.dateInterval(of: component, for: date)?.start ?? date
-    }
-
-    private func hourKey(forEpoch epoch: Double) -> Int64 {
-        Int64(bucketStart(Date(timeIntervalSince1970: epoch), component: .hour).timeIntervalSince1970)
     }
 
     private func hourStart(ofEpoch epoch: Double) -> Double {

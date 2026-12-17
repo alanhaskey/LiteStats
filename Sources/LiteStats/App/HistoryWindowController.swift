@@ -41,7 +41,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
     var onClose: (() -> Void)?
     let eventUpdates: EventUpdates
 
-    init(store: HistoryStore, initialSelection: HistorySelection = .today, showEvents: Bool = false) {
+    init(store: HistoryStore, initialSelection: HistorySelection = .today, showEvents: Bool = false, initialAIAccountID: UUID? = nil) {
         let window = HistoryWindow(
             contentRect: NSRect(origin: .zero, size: HistoryView.size),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView, .resizable],
@@ -56,7 +56,7 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
 
         window.delegate = self
-        let host = NSHostingView(rootView: HistoryView(store: store, eventUpdates: eventUpdates, initialSelection: initialSelection, showEvents: showEvents))
+        let host = NSHostingView(rootView: HistoryView(store: store, eventUpdates: eventUpdates, initialSelection: initialSelection, showEvents: showEvents, initialAIAccountID: initialAIAccountID))
         host.sizingOptions = []
         host.frame = window.contentView?.bounds ?? .zero
         host.autoresizingMask = [.width, .height]
